@@ -20,6 +20,14 @@ import pandas as pd
 
 
 SQLITE_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
+MERGED_PARQUET = "all_plates.parquet"  # NB00's optional merged table, next to the per-plate files
+
+
+def converted_files(folder: Path) -> list[Path]:
+    """Return the NB00 Parquet files to read: the merged table if NB00 made one, else one file per plate."""
+    folder = Path(folder)
+    merged = folder / MERGED_PARQUET
+    return [merged] if merged.is_file() else sorted(folder.glob("*.parquet"))
 
 
 def discover_single_cell_inputs(
@@ -30,15 +38,15 @@ def discover_single_cell_inputs(
 ) -> dict[str, list[Path]]:
     """Discover supported samples-retrieval inputs without treating absent outputs as errors.
 
-    ``converted`` lists the Parquet files written by NB00 (``convert_to_parquet``) in
-    ``converted_dir``. SQLite databases and CellProfiler CSV exports in ``backend_dir`` are
+    ``converted`` lists the Parquet files written by NB00 in ``converted_dir`` (see
+    :func:`converted_files`). SQLite databases and CellProfiler CSV exports in ``backend_dir`` are
     raw inputs. A parquet produced by an earlier samples-retrieval run is an optional resume
     source; its absence is the normal state on a first run.
     """
     backend_dir = Path(backend_dir)
     files = sorted(p for p in backend_dir.iterdir() if p.is_file()) if backend_dir.is_dir() else []
     discovered = {
-        "converted": sorted(Path(converted_dir).glob("*.parquet")) if converted_dir is not None else [],
+        "converted": converted_files(converted_dir) if converted_dir is not None else [],
         "sqlite": [p for p in files if p.suffix.lower() in SQLITE_SUFFIXES],
         "csv": [p for p in files if p.suffix.lower() == ".csv"],
         "parquet": [],

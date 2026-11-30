@@ -34,13 +34,17 @@ def _(mo):
 
     | CellProfiler module | Files | CytoTable preset | Output |
     |---|---|---|---|
-    | ExportToDatabase | `<name>.sqlite` (tables `Per_Image`, `Per_Cells`, `Per_Cytoplasm`, `Per_Nuclei`) | `cellprofiler_sqlite` | `<name>.parquet` |
+    | ExportToDatabase | `<name>.db` or `<name>.sqlite` (tables `Per_Image`, `Per_Cells`, `Per_Cytoplasm`, `Per_Nuclei`) | `cellprofiler_sqlite` | `<name>.parquet` |
     | ExportToSpreadsheet | a folder with `Image.csv`, `Cells.csv`, `Cytoplasm.csv`, `Nuclei.csv` | `cellprofiler_csv` | `<folder>.parquet` |
 
     Each SQLite file or CSV folder is one CellProfiler *run* (usually one plate) and becomes one
     Parquet file. If the folder holds both SQLite and CSV files, only the SQLite files are converted.
+    The plate column of each file holds the run's name (`250123_142801_Plate_1.sqlite` gives plate
+    `250123_142801_Plate_1`), not CellProfiler's own plate value, which is often the same
+    (`Plate_1`) in every run.
 
-    **Output:** `analysis/<EXPERIMENT_ID>/outputs/parquet/<name>.parquet`
+    **Output:** `analysis/<EXPERIMENT_ID>/outputs/parquet/<name>.parquet`; optionally all plates merged
+    into one table, `all_plates.parquet` (only the features every plate has).
 
     ## Execution logic
 
@@ -85,10 +89,19 @@ def _(Path, mo):
     sys.path.insert(0, str(REPO_ROOT / "workspace"))
 
     from hca_pipeline.config import ExperimentConfig
-    from hca_pipeline.cytotable_convert import convert_to_parquet, parquet_dir
+    from hca_pipeline.cytotable_convert import convert_to_parquet, merge_parquet, parquet_dir
+    from hca_pipeline.io import MERGED_PARQUET, SQLITE_SUFFIXES
 
     mo.callout(mo.md(f"✅ Loaded `hca_pipeline` from `{REPO_ROOT / 'workspace'}`."), kind="success")
-    return ExperimentConfig, REPO_ROOT, convert_to_parquet, parquet_dir
+    return (
+        ExperimentConfig,
+        MERGED_PARQUET,
+        REPO_ROOT,
+        SQLITE_SUFFIXES,
+        convert_to_parquet,
+        merge_parquet,
+        parquet_dir,
+    )
 
 
 @app.cell
@@ -149,6 +162,34 @@ def _(REPO_ROOT, experiment_id_input, mo, overwrite_input, parquet_dir):
 
 
 @app.cell
+def _(MERGED_PARQUET, PARQUET_DIR, mo):
+    # starts ticked if an earlier run merged, so reopening the notebook keeps the merged table
+    merge_input = mo.ui.checkbox(
+        value=(PARQUET_DIR / MERGED_PARQUET).exists(), label="Merge all plates into one table"
+    )
+    mo.vstack(
+        [
+            merge_input,
+            mo.callout(
+                mo.md(
+                    f"""
+                    Each plate is converted to its own file, and its plate column holds the raw file's name.
+                    Ticked, the plates are also stacked into one table, `{MERGED_PARQUET}`, and the next
+                    notebooks read that table.
+
+                    **Merging keeps only the features measured in every plate.** A feature that is missing
+                    from even one plate is dropped from the merged table. The dropped features are listed
+                    after the merge. The per-plate files are kept and keep all their features.
+                    """
+                ),
+                kind="warn",
+            ),
+        ]
+    )
+    return (merge_input,)
+
+
+@app.cell
 def _(mo):
     mo.md(r"""
     ## 2 — Convert with CytoTable
@@ -177,7 +218,7 @@ def _(DB_ROOT, OVERWRITE, PARQUET_DIR, convert_to_parquet, mo, print):
     mo.stop(
         not PARQUET_FILES,
         mo.callout(
-            mo.md(f"**Nothing to convert:** no `.sqlite` file or `Image.csv` from CellProfiler under `{DB_ROOT}`."),
+            mo.md(f"**Nothing to convert:** no `.db`/`.sqlite` file or `Image.csv` from CellProfiler under `{DB_ROOT}`."),
             kind="warn",
         ),
     )
@@ -201,6 +242,32 @@ def _(PARQUET_FILES, pd, pq):
 
 
 @app.cell
+def _(MERGED_PARQUET, PARQUET_DIR, PARQUET_FILES, merge_input, merge_parquet, mo, pq):
+    MERGED_FILE = PARQUET_DIR / MERGED_PARQUET
+    if not merge_input.value:
+        MERGED_FILE.unlink(missing_ok=True)  # otherwise NB01 and NB04 would keep reading an old merge
+        _out = mo.callout(mo.md(f"Plates kept as **{len(PARQUET_FILES)} separate files**."), kind="info")
+    else:
+        _dropped = merge_parquet(PARQUET_FILES, MERGED_FILE)
+        _list = ", ".join(f"`{c}`" for c in _dropped[:50]) + (" …" if len(_dropped) > 50 else "")
+        _out = mo.callout(
+            mo.md(
+                f"**Merged {len(PARQUET_FILES)} plates** into `{MERGED_FILE.name}`: "
+                f"{pq.ParquetFile(MERGED_FILE).metadata.num_rows:,} cells, "
+                f"{pq.ParquetFile(MERGED_FILE).metadata.num_columns:,} columns.\n\n"
+                + (
+                    f"⚠️ **{len(_dropped)} features dropped** because at least one plate does not have them: {_list}"
+                    if _dropped
+                    else "Every plate has the same features; none were dropped."
+                )
+            ),
+            kind="warn" if _dropped else "success",
+        )
+    _out
+    return (MERGED_FILE,)
+
+
+@app.cell
 def _(mo):
     mo.md(r"""
     ## 3 — Provenance
@@ -214,10 +281,12 @@ def _(mo):
 def _(
     DB_ROOT,
     EXPERIMENT_ID,
+    MERGED_FILE,
     OVERWRITE,
     PARQUET_FILES,
     REPO_ROOT,
     RESULTS_DIR,
+    SQLITE_SUFFIXES,
     datetime,
     platform,
     print,
@@ -227,11 +296,15 @@ def _(
     import duckdb
     from hca_pipeline.provenance import canonicalize_provenance, provenance_json
 
-    _raw = sorted(p for p in DB_ROOT.rglob("*") if p.suffix.lower() in {".sqlite", ".csv"})
+    _raw = sorted(p for p in DB_ROOT.rglob("*") if p.suffix.lower() in SQLITE_SUFFIXES | {".csv"})
     _record = canonicalize_provenance(
         {
             "pipeline": {"executed_at_utc": datetime.now(timezone.utc).isoformat()},
-            "configuration": {"converter": "CytoTable", "overwrite_existing_outputs": OVERWRITE},
+            "configuration": {
+                "converter": "CytoTable",
+                "overwrite_existing_outputs": OVERWRITE,
+                "merged_plates": MERGED_FILE.exists(),
+            },
             "environment": {
                 "python_version": platform.python_version(),
                 "cytotable_version": getattr(cytotable, "__version__", "unknown"),
@@ -242,7 +315,7 @@ def _(
         experiment_id=EXPERIMENT_ID,
         repo_root=REPO_ROOT,
         dependencies=_raw,
-        outputs=PARQUET_FILES,
+        outputs=PARQUET_FILES + ([MERGED_FILE] if MERGED_FILE.exists() else []),
     )
     _path = RESULTS_DIR / "provenance_nb00_latest.json"
     _path.write_text(provenance_json(_record), encoding="utf-8")
@@ -256,7 +329,8 @@ def _(mo):
     ## Notebook complete
 
     The raw CellProfiler output is now Parquet, one row per cell, in
-    `analysis/<EXPERIMENT_ID>/outputs/parquet/`. Next: open NB01 (data QC).
+    `analysis/<EXPERIMENT_ID>/outputs/parquet/`. NB01 and NB04 read the merged table if you made one,
+    otherwise the per-plate files. Next: open NB01 (data QC).
     """)
     return
 

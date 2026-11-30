@@ -121,7 +121,9 @@ def _(Path, mo):
         raise FileNotFoundError(f"hca_pipeline package directory not found: {_pipelines_dir / 'hca_pipeline'}")
     sys.path.insert(0, str(_pipelines_dir))
 
+    from hca_pipeline import pubfig as pf
     from hca_pipeline.config import ExperimentConfig
+    from hca_pipeline.cytotable_convert import parquet_dir, read_qc_columns
     from hca_pipeline.data_qc import (
         PROFILE_QC_DESCRIPTIONS,
         SITE_KEYS,
@@ -138,7 +140,6 @@ def _(Path, mo):
         site_quality_from_cellprofiler,
         site_quality_from_pixels,
     )
-    from hca_pipeline import pubfig as pf
     from hca_pipeline.data_qc_figures import (
         fig_cell_crops,
         fig_dna_content,
@@ -151,8 +152,8 @@ def _(Path, mo):
         shared_limits,
     )
     from hca_pipeline.image_qc import read_image, robust_rescale_image, scan_images
-    from hca_pipeline.cytotable_convert import parquet_dir, read_qc_columns
     from hca_pipeline.io import (
+        converted_files,
         write_parquet_protected,
         write_summary_table_protected,
     )
@@ -174,6 +175,7 @@ def _(Path, mo):
         SITE_KEYS,
         annotate_per_plate,
         cellprofiler_quality_channels,
+        converted_files,
         crop_centered,
         dedupe_meta,
         dna_content_groups,
@@ -396,13 +398,14 @@ def _(mo):
 @app.cell
 def _(
     PARQUET_DIR,
+    converted_files,
     dedupe_meta,
     ensure_core_metadata,
     mo,
     print,
     read_qc_columns,
 ):
-    INPUT_PATHS = sorted(PARQUET_DIR.glob("*.parquet"))
+    INPUT_PATHS = converted_files(PARQUET_DIR)  # the merged table if NB00 made one, else one file per plate
     mo.stop(
         not INPUT_PATHS,
         mo.callout(

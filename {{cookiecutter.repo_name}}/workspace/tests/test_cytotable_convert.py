@@ -19,8 +19,20 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-from hca_pipeline.cytotable_convert import convert_to_parquet, parquet_dir, read_qc_columns
-from hca_pipeline.io import discover_single_cell_inputs, read_cellprofiler_sqlite, select_single_cell_input
+from hca_pipeline.cytotable_convert import (
+    convert_to_parquet,
+    find_runs,
+    merge_parquet,
+    parquet_dir,
+    read_qc_columns,
+)
+from hca_pipeline.io import (
+    MERGED_PARQUET,
+    converted_files,
+    discover_single_cell_inputs,
+    read_cellprofiler_sqlite,
+    select_single_cell_input,
+)
 
 KEYS = ["ImageNumber", "Cells_Number_Object_Number"]
 
@@ -238,12 +250,32 @@ class SqlitePresetTests(unittest.TestCase):
                 convert_to_parquet(raw, tmp / "out", progress=quiet)
             self.assertEqual(list((tmp / "out").glob("*.parquet")), [])
 
-    def test_a_db_file_is_rejected_with_a_rename_hint(self):
+    def test_a_db_file_converts_like_a_sqlite_file_and_is_left_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            write_sqlite(tmp / "DefaultDB.db", make_tables())
-            with self.assertRaisesRegex(ValueError, r"\.sqlite"):
-                convert_to_parquet(tmp, tmp / "out", progress=quiet)
+            raw = tmp / "raw"
+            raw.mkdir()
+            write_sqlite(raw / "250123_142801_Plate_1.db", make_tables())
+            before = (raw / "250123_142801_Plate_1.db").read_bytes()
+            (path,) = convert_to_parquet(raw, tmp / "out", progress=quiet)
+            got = pd.read_parquet(path)
+            expected = read_cellprofiler_sqlite(raw / "250123_142801_Plate_1.db", progress=quiet)
+            self.assertEqual(path.name, "250123_142801_Plate_1.parquet")
+            assert_same_cells(self, got, expected.assign(Image_Metadata_Plate="250123_142801_Plate_1"))
+            self.assertEqual((raw / "250123_142801_Plate_1.db").read_bytes(), before)
+            self.assertEqual(sorted(p.name for p in raw.iterdir()), ["250123_142801_Plate_1.db"])
+            self.assertEqual(sorted(p.name for p in (tmp / "out").iterdir()), ["250123_142801_Plate_1.parquet"])
+
+    def test_problems_are_found_before_converting_so_the_app_can_show_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            raw = tmp / "raw"
+            for path in (raw / "A" / "B_C.db", raw / "A_B" / "C.sqlite"):
+                path.parent.mkdir(parents=True)
+                write_sqlite(path, make_tables())
+            with self.assertRaisesRegex(ValueError, "A_B_C.parquet"):
+                find_runs(raw)
+            self.assertEqual(find_runs(tmp / "missing"), [])
 
 
 class CsvPresetTests(unittest.TestCase):
@@ -269,9 +301,10 @@ class CsvPresetTests(unittest.TestCase):
         a = got.rename(columns={"Metadata_Plate": "Image_Metadata_Plate", "Metadata_Well": "Image_Metadata_Well"})
         a = a.sort_values(KEYS).reset_index(drop=True)
         b = reference.sort_values(KEYS).reset_index(drop=True)
-        for column in same_name + ["Image_Metadata_Plate", "Image_Metadata_Well"]:
+        for column in same_name + ["Image_Metadata_Well"]:
             self.assertIn(column, a.columns)
             self.assertEqual(a[column].astype(str).tolist(), b[column].astype(str).tolist(), column)
+        self.assertEqual(set(a["Image_Metadata_Plate"]), {"exp"})  # the plate is the run folder's name
 
     def test_a_run_without_image_quality_columns_converts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -606,10 +639,20 @@ class SamplesRetrievalInputTests(unittest.TestCase):
             )
             self.assertEqual(kind, "converted")
             self.assertEqual(paths, converted)
-            # NB04 reads each file with pd.read_parquet; each must equal the raw SQLite reader
+            # NB04 reads each file with pd.read_parquet; each must equal the raw SQLite reader,
+            # except that the plate is the file name
             for path in paths:
                 expected = read_cellprofiler_sqlite(raw / f"{path.stem}.sqlite", progress=quiet)
-                assert_same_cells(self, pd.read_parquet(path), expected)
+                assert_same_cells(self, pd.read_parquet(path), expected.assign(Image_Metadata_Plate=path.stem))
+
+    def test_nb04_reads_the_merged_table_instead_of_the_plate_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in ("P1", "P2", MERGED_PARQUET):
+                pd.DataFrame({"x": [1]}).to_parquet(folder / f"{Path(name).stem}.parquet")
+            self.assertEqual(converted_files(folder), [folder / MERGED_PARQUET])
+            (folder / MERGED_PARQUET).unlink()
+            self.assertEqual(converted_files(folder), [folder / "P1.parquet", folder / "P2.parquet"])
 
     def test_raw_sqlite_is_used_when_nb00_has_not_run(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -635,6 +678,83 @@ class SamplesRetrievalInputTests(unittest.TestCase):
             )
             previous.unlink()
             self.assertEqual(select_single_cell_input(discover_single_cell_inputs(raw, previous_parquet=previous)), (None, []))
+
+
+class PlateNameTests(unittest.TestCase):
+    """The plate column holds the raw file's name, so plates with the same CellProfiler plate value stay apart."""
+
+    def test_plates_are_named_after_their_files_not_the_cellprofiler_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            raw = sqlite_folder(tmp, "250123_142801_Plate_1", "250128_131057_Plate_1")  # both say "PlateA" inside
+            (raw / "PlateC").mkdir()
+            write_sqlite(raw / "PlateC" / "P1.sqlite", make_tables(3))
+            paths = convert_to_parquet(raw, tmp / "out", progress=quiet)
+            plates = [set(pd.read_parquet(p, columns=["Image_Metadata_Plate"])["Image_Metadata_Plate"]) for p in paths]
+        self.assertEqual(plates, [{"250123_142801_Plate_1"}, {"250128_131057_Plate_1"}, {"PlateC_P1"}])
+
+    def test_a_plate_column_is_added_when_cellprofiler_stored_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            tables = make_tables()
+            tables["Per_Image"] = tables["Per_Image"].drop(columns="Image_Metadata_Plate")
+            (tmp / "raw").mkdir()
+            write_sqlite(tmp / "raw" / "P1.sqlite", tables)
+            (path,) = convert_to_parquet(tmp / "raw", tmp / "out", progress=quiet)
+            got = pd.read_parquet(path)
+        self.assertEqual(set(got["Image_Metadata_Plate"]), {"P1"})
+        self.assertEqual(len(got), 27)
+
+
+class MergeTests(unittest.TestCase):
+    """Optional merge of the per-plate files into one table with the features every plate has."""
+
+    def write(self, folder: Path, name: str, df: pd.DataFrame) -> Path:
+        path = folder / f"{name}.parquet"
+        df.to_parquet(path, index=False)
+        return path
+
+    def test_only_features_of_every_plate_are_kept_and_the_dropped_ones_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            p1 = self.write(tmp, "P1", pd.DataFrame({"Metadata_Plate": ["P1"] * 2, "a": [1, 2], "only_p1": [0.1, 0.2]}))
+            p2 = self.write(tmp, "P2", pd.DataFrame({"Metadata_Plate": ["P2"] * 3, "a": [3, 4, 5], "only_p2": [1, 1, 1]}))
+            dropped = merge_parquet([p1, p2], tmp / MERGED_PARQUET)
+            got = pd.read_parquet(tmp / MERGED_PARQUET)
+        self.assertEqual(dropped, ["only_p1", "only_p2"])
+        self.assertEqual(list(got.columns), ["Metadata_Plate", "a"])
+        self.assertEqual(got["Metadata_Plate"].tolist(), ["P1", "P1", "P2", "P2", "P2"])
+        self.assertEqual(got["a"].tolist(), [1, 2, 3, 4, 5])
+
+    def test_a_column_with_int_in_one_plate_and_float_in_another_keeps_its_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            p1 = self.write(tmp, "P1", pd.DataFrame({"a": [1, 2]}))
+            p2 = self.write(tmp, "P2", pd.DataFrame({"a": [0.5]}))
+            self.assertEqual(merge_parquet([p1, p2], tmp / MERGED_PARQUET), [])
+            self.assertEqual(pd.read_parquet(tmp / MERGED_PARQUET)["a"].tolist(), [1.0, 2.0, 0.5])
+
+    def test_an_up_to_date_merge_is_not_rewritten_but_a_changed_plate_is_merged_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            p1 = self.write(tmp, "P1", pd.DataFrame({"a": [1]}))
+            p2 = self.write(tmp, "P2", pd.DataFrame({"a": [2]}))
+            dest = tmp / MERGED_PARQUET
+            merge_parquet([p1, p2], dest)
+            first = dest.stat().st_mtime_ns
+            merge_parquet([p1, p2], dest)
+            self.assertEqual(dest.stat().st_mtime_ns, first)
+            self.write(tmp, "P2", pd.DataFrame({"a": [2, 3]}))
+            os.utime(p2, ns=(first + 10**9, first + 10**9))  # P2 converted again, after the merge
+            merge_parquet([p1, p2], dest)
+            self.assertEqual(pd.read_parquet(dest)["a"].tolist(), [1, 2, 3])
+
+    def test_a_plate_file_with_the_merged_name_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            clash = self.write(tmp, Path(MERGED_PARQUET).stem, pd.DataFrame({"a": [1]}))
+            with self.assertRaisesRegex(ValueError, "Rename"):
+                merge_parquet([clash], tmp / MERGED_PARQUET)
 
 
 class LocationTests(unittest.TestCase):

@@ -103,12 +103,19 @@ Later notebooks read only the columns they need, which is fast even for thousand
 
 Each SQLite file or CSV folder is one CellProfiler run and becomes one Parquet file; runs are converted
 separately because `ImageNumber` restarts in every run. If there are SQLite files, CSV files are not used.
-A `.db` file must be renamed to `.sqlite` (CytoTable reads only that extension). A file that already
-exists is kept unless **Overwrite existing outputs** is on.
+`.db`, `.sqlite` and `.sqlite3` files are all accepted; a `.db` file is linked under a `.sqlite` name in a
+temporary folder, because CytoTable reads only that extension (the raw file is not changed). A file that
+already exists is kept unless **Overwrite existing outputs** is on.
 
 The notebook makes one call, `convert_to_parquet(DB_ROOT, PARQUET_DIR, overwrite=...)` from
 `hca_pipeline.cytotable_convert`, which holds the only `cytotable.convert` call.
 
+- **Plate name:** the plate column holds the run's name, i.e. the raw file or folder name
+  (`250123_142801_Plate_1.sqlite` → `250123_142801_Plate_1`), not CellProfiler's own value, which is
+  often the same (`Plate_1`) in every run. `barcode_platemap.csv` must use these names.
+- **Merge (optional):** a checkbox stacks all plates into `outputs/parquet/all_plates.parquet`. It keeps
+  only the features every plate has and lists the dropped ones; the per-plate files are kept. NB01 and
+  the samples-retrieval notebook read the merged table when it exists, otherwise the per-plate files.
 - **Join:** the presets are used as they are except for the join. The preset joins keep only the image file
   names (and, for SQLite, well and plate), so they drop plate/well/site, `Image_ImageQuality_*` and
   `Image_PathName_*`, which data QC needs. The replacement joins keep every image column, with the presets'

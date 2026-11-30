@@ -47,10 +47,13 @@ from pathlib import Path
 import cytotable
 import pandas as pd
 import parsl
+import pyarrow as pa
 import pyarrow.parquet as pq
 from parsl.config import Config
 from parsl.errors import NoDataFlowKernelError
 from parsl.executors.threads import ThreadPoolExecutor
+
+from .io import SQLITE_SUFFIXES
 
 # CytoTable finds a CSV table by its file name without the extension, in any case.
 CSV_TABLES = ("image", "cells", "cytoplasm", "nuclei")
@@ -63,9 +66,9 @@ CSV_TABLES = ("image", "cells", "cytoplasm", "nuclei")
 # Join for ExportToDatabase (SQLite). Column names already start with the table name
 # (Cells_Number_Object_Number). The preset renames ImageNumber to Metadata_ImageNumber;
 # this join names it ImageNumber again, because the data-QC notebook matches cells on it.
+# The plate column is set to the run's file name (see _plate_sql), whether or not CellProfiler stored one.
 SQLITE_JOIN = """
-SELECT image.Metadata_ImageNumber AS ImageNumber,
-       image.* EXCLUDE (Metadata_ImageNumber),
+SELECT image.*,
        cytoplasm.* EXCLUDE (Metadata_ImageNumber),
        cells.* EXCLUDE (Metadata_ImageNumber),
        nuclei.* EXCLUDE (Metadata_ImageNumber)
@@ -76,8 +79,10 @@ JOIN read_parquet('per_cells.parquet') AS cells
 JOIN read_parquet('per_nuclei.parquet') AS nuclei
   ON nuclei.Metadata_ImageNumber = cytoplasm.Metadata_ImageNumber
  AND nuclei.Nuclei_Number_Object_Number = cytoplasm.Cytoplasm_Parent_Nuclei
-JOIN read_parquet('per_image.parquet') AS image
-  ON image.Metadata_ImageNumber = cytoplasm.Metadata_ImageNumber
+JOIN (SELECT Metadata_ImageNumber AS ImageNumber, {plate} AS Image_Metadata_Plate,
+             COLUMNS(c -> c NOT IN ('Metadata_ImageNumber', 'Image_Metadata_Plate'))
+      FROM read_parquet('per_image.parquet')) AS image
+  ON image.ImageNumber = cytoplasm.Metadata_ImageNumber
 """
 
 # Join for ExportToSpreadsheet (CSV). Column names do not start with the table name; the preset
@@ -101,9 +106,10 @@ JOIN ({image_columns} FROM read_parquet('image.parquet')) AS image
 # The CSV preset adds "Image_" only to image columns that do not already start with "Image".
 # ImageQuality_PowerLogLogSlope_DNA therefore keeps its raw name. These two parts of the image
 # query rename it to Image_ImageQuality_PowerLogLogSlope_DNA, the name the SQLite output uses.
+# The CSV preset names the plate column Metadata_Plate; it is set to the run's folder name.
 CSV_IMAGE_COLUMNS = (
-    "SELECT Metadata_ImageNumber AS ImageNumber, "
-    "COLUMNS(c -> c <> 'Metadata_ImageNumber' AND NOT starts_with(c, 'ImageQuality_'))"
+    "SELECT Metadata_ImageNumber AS ImageNumber, {plate} AS Metadata_Plate, "
+    "COLUMNS(c -> c NOT IN ('Metadata_ImageNumber', 'Metadata_Plate') AND NOT starts_with(c, 'ImageQuality_'))"
 )
 CSV_IMAGE_QUALITY = r", COLUMNS('^ImageQuality_(.*)') AS 'Image_ImageQuality_\1'"
 
@@ -136,7 +142,8 @@ def convert_to_parquet(
 ) -> list[Path]:
     """Convert every CellProfiler run in a folder to one Parquet file per run.
 
-    The function searches ``source_dir`` and its subfolders. Each ``.sqlite`` file is one run.
+    The function searches ``source_dir`` and its subfolders. Each SQLite file (``.sqlite``, ``.db``
+    or ``.sqlite3``) is one run.
     Each folder that holds Image.csv is one run. CytoTable converts each run with its CellProfiler
     preset and the join of this module (see the module notes).
 
@@ -168,8 +175,8 @@ def convert_to_parquet(
     ------
     ValueError
         If a CSV folder misses one of the four tables, if one CSV run folder lies inside another,
-        if the folder holds ``.db`` files but no ``.sqlite`` file, or if two runs would get the same
-        file name (``A/B_C.sqlite`` and ``A_B/C.sqlite`` both give ``A_B_C.parquet``).
+        or if two runs would get the same file name (``A/B_C.sqlite`` and ``A_B/C.db`` both give
+        ``A_B_C.parquet``). These checks run before any file is converted.
 
     Notes
     -----
@@ -187,18 +194,9 @@ def convert_to_parquet(
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    # check all names before converting anything: a clash would skip or overwrite one run
-    runs = _find_runs(Path(source_dir))
-    names = [name for name, _, _ in runs]
-    clashes = sorted({n for n in names if names.count(n) > 1})
-    if clashes:
-        raise ValueError(
-            f"Two runs in {source_dir} would both be saved as {clashes[0]}.parquet. Rename one of them."
-        )
-
     # iterating over the runs in the source folder
     outputs = []
-    for name, source, kind in runs:
+    for name, source, kind in find_runs(source_dir):
         final = dest_dir / f"{name}.parquet"
         outputs.append(final)
         if final.exists() and not overwrite:
@@ -219,13 +217,18 @@ def convert_to_parquet(
 
         # run conversion
         try:
+            # CytoTable reads SQLite only with the .sqlite extension; give a .db file that name
+            if kind == "sqlite" and source.suffix.lower() != ".sqlite":
+                source = _sqlite_alias(source, work / f"{name}.sqlite")
             result = cytotable.convert(
                 source_path=str(source),
                 dest_path=str(work / final.name),
                 dest_datatype="parquet",
                 source_datatype=kind,
                 preset=f"cellprofiler_{kind}",
-                joins=SQLITE_JOIN if kind == "sqlite" else _csv_join(source),
+                joins=(
+                    SQLITE_JOIN.format(plate=_plate_sql(name)) if kind == "sqlite" else _csv_join(source, name)
+                ),
                 chunk_size=chunk_size,
                 # Threads instead of separate processes, so it also works on Windows. Parsl (the task
                 # runner CytoTable uses) writes its logs to the temporary folder, not to ./runinfo.
@@ -297,6 +300,95 @@ def read_qc_columns(
     )
 
 
+def merge_parquet(paths: Sequence[Path], dest: Path) -> list[str]:
+    """Stack per-plate Parquet files into one file with only the columns every plate has.
+
+    Parameters
+    ----------
+    paths : sequence of Path
+        The per-plate files, for example the list returned by :func:`convert_to_parquet`.
+    dest : Path
+        The merged file. It is rewritten only when it is missing or older than an input, or
+        holds other rows or columns than the inputs give.
+
+    Returns
+    -------
+    list of str
+        The columns left out because at least one plate lacks them, sorted. Empty when every
+        plate has the same columns.
+
+    Raises
+    ------
+    ValueError
+        If ``dest`` is also one of ``paths`` (a plate file with the merged file's name).
+
+    Notes
+    -----
+    Rows are read in batches, so memory stays small. A column with different types in two
+    plates (int in one, float in the other) gets the wider type.
+    """
+    paths, dest = [Path(p) for p in paths], Path(dest)
+    if dest in paths:
+        raise ValueError(f"A plate file is named {dest.name}, like the merged file. Rename that plate's raw file.")
+
+    schemas = [pq.read_schema(p) for p in paths]
+    shared = [n for n in schemas[0].names if all(n in s.names for s in schemas[1:])]
+    dropped = sorted({n for s in schemas for n in s.names} - set(shared))
+    n_rows = sum(pq.ParquetFile(p).metadata.num_rows for p in paths)
+
+    if dest.exists() and all(dest.stat().st_mtime >= p.stat().st_mtime for p in paths):
+        merged = pq.ParquetFile(dest)
+        if merged.schema_arrow.names == shared and merged.metadata.num_rows == n_rows:
+            return dropped  # up to date
+
+    schema = pa.unify_schemas(
+        [pa.schema([s.field(n) for n in shared]) for s in schemas], promote_options="permissive"
+    )
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    try:
+        with pq.ParquetWriter(tmp, schema) as writer:
+            for path in paths:
+                for batch in pq.ParquetFile(path).iter_batches(columns=shared):
+                    writer.write_table(pa.Table.from_batches([batch]).select(shared).cast(schema))
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dropped
+
+
+def find_runs(source_dir: Path) -> list[tuple[str, Path, str]]:
+    """List the CellProfiler runs :func:`convert_to_parquet` would convert, with all its checks.
+
+    Use it to show the user what was found before converting anything.
+
+    Parameters
+    ----------
+    source_dir : Path
+        Folder with the raw CellProfiler output.
+
+    Returns
+    -------
+    list of tuple (str, Path, str)
+        For each run: the output name (also the plate name), the source (a ``.sqlite`` file or a
+        CSV folder) and the kind, ``"sqlite"`` or ``"csv"``. Empty if the folder does not exist or
+        holds no CellProfiler output.
+
+    Raises
+    ------
+    ValueError
+        For the problems listed in :func:`convert_to_parquet`, before any file is written.
+    """
+    runs = _find_runs(Path(source_dir))
+    # a name clash would skip or overwrite one run
+    names = [name for name, _, _ in runs]
+    clashes = sorted({n for n in names if names.count(n) > 1})
+    if clashes:
+        raise ValueError(
+            f"Two runs in {source_dir} would both be saved as {clashes[0]}.parquet. Rename one of them."
+        )
+    return runs
+
+
 # --------------------------------------------------------------------------- helpers
 def _find_runs(source_dir: Path) -> list[tuple[str, Path, str]]:
     """Find the CellProfiler runs in a folder and its subfolders.
@@ -309,16 +401,15 @@ def _find_runs(source_dir: Path) -> list[tuple[str, Path, str]]:
     Returns
     -------
     list of tuple (str, Path, str)
-        For each run: the output name, the source (a ``.sqlite`` file or a CSV folder) and the
-        kind, ``"sqlite"`` or ``"csv"``. The list is empty if the folder does not exist or holds
-        no CellProfiler output.
+        For each run: the output name, the source (a ``.sqlite``, ``.db`` or ``.sqlite3`` file, or
+        a CSV folder) and the kind, ``"sqlite"`` or ``"csv"``. The list is empty if the folder does
+        not exist or holds no CellProfiler output.
 
     Raises
     ------
     ValueError
-        If a CSV folder misses one of the four tables, if one CSV run folder lies inside another
-        (CytoTable reads subfolders too, so the two runs would be mixed), or if there are ``.db``
-        files but no ``.sqlite`` file (CytoTable reads SQLite only with the ``.sqlite`` extension).
+        If a CSV folder misses one of the four tables, or if one CSV run folder lies inside another
+        (CytoTable reads subfolders too, so the two runs would be mixed).
     """
     if not source_dir.is_dir():
         return []
@@ -329,13 +420,9 @@ def _find_runs(source_dir: Path) -> list[tuple[str, Path, str]]:
             parts = (*parts[:-1], path.stem)
         return "_".join(parts) or source_dir.name
 
-    databases = sorted(source_dir.rglob("*.sqlite"))
+    databases = sorted(p for p in source_dir.rglob("*") if p.is_file() and p.suffix.lower() in SQLITE_SUFFIXES)
     if databases:
         return [(name(p), p, "sqlite") for p in databases]
-    if any(source_dir.rglob("*.db")):
-        raise ValueError(
-            f"CytoTable reads SQLite files only with the .sqlite extension. Rename the .db files in {source_dir}."
-        )
 
     # sorted, so runs are converted and listed in the same order every time
     folders = sorted(
@@ -364,13 +451,38 @@ def _find_runs(source_dir: Path) -> list[tuple[str, Path, str]]:
     return [(name(f), f, "csv") for f in folders]
 
 
-def _csv_join(folder: Path) -> str:
+def _sqlite_alias(path: Path, alias: Path) -> Path:
+    """Make ``alias`` (a ``.sqlite`` name) point to the database ``path`` and return it.
+
+    A hard link costs no disk space and leaves the raw file as it is. If the two folders are on
+    different drives, where a hard link is impossible, the database is copied instead.
+    """
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(path, alias)
+    except OSError:
+        shutil.copy2(path, alias)
+    return alias
+
+
+def _plate_sql(name: str) -> str:
+    """Return the run name as an SQL text literal, the value of the plate column.
+
+    CellProfiler's own plate value is often generic ("Plate_1" in every run); the file name
+    is specific, so plates stay apart when their tables are merged.
+    """
+    return "'" + name.replace("'", "''") + "'"
+
+
+def _csv_join(folder: Path, name: str) -> str:
     """Build the join query for one CSV run.
 
     Parameters
     ----------
     folder : Path
         The run's folder with Image.csv, Cells.csv, Cytoplasm.csv and Nuclei.csv.
+    name : str
+        The run's output name, written to the plate column.
 
     Returns
     -------
@@ -389,7 +501,8 @@ def _csv_join(folder: Path) -> str:
 
     # return the join query with the image query filled in. The query renames ImageQuality_* columns only if Image.csv has them.
     return CSV_JOIN.format(
-        image_columns=CSV_IMAGE_COLUMNS + (CSV_IMAGE_QUALITY if has_quality else "")
+        image_columns=CSV_IMAGE_COLUMNS.format(plate=_plate_sql(name))
+        + (CSV_IMAGE_QUALITY if has_quality else "")
     )
 
 
