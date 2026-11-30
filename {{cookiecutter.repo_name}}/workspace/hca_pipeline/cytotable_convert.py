@@ -55,10 +55,10 @@ from parsl.executors.threads import ThreadPoolExecutor
 # CytoTable finds a CSV table by its file name without the extension, in any case.
 CSV_TABLES = ("image", "cells", "cytoplasm", "nuclei")
 
-# Setting modified join queres for CytoTable. The preset joins keep only the image
+# Setting modified join queries for CytoTable. The preset joins keep only the image
 # file names from the Image table (the SQLite preset also keeps well and plate).
 # Data QC needs more image columns: plate, well and site, "Image_ImageQuality_*"
-# (blur and saturation) and "Image_PathName_*". (requirded for qc notebook)
+# (blur and saturation) and "Image_PathName_*". (required for qc notebook)
 
 # Join for ExportToDatabase (SQLite). Column names already start with the table name
 # (Cells_Number_Object_Number). The preset renames ImageNumber to Metadata_ImageNumber;
@@ -167,7 +167,8 @@ def convert_to_parquet(
     ------
     ValueError
         If a CSV folder misses one of the four tables, if one CSV run folder lies inside another,
-        or if the folder holds ``.db`` files but no ``.sqlite`` file.
+        if the folder holds ``.db`` files but no ``.sqlite`` file, or if two runs would get the same
+        file name (``A/B_C.sqlite`` and ``A_B/C.sqlite`` both give ``A_B_C.parquet``).
 
     Notes
     -----
@@ -185,9 +186,18 @@ def convert_to_parquet(
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
+    # check all names before converting anything: a clash would skip or overwrite one run
+    runs = _find_runs(Path(source_dir))
+    names = [name for name, _, _ in runs]
+    clashes = sorted({n for n in names if names.count(n) > 1})
+    if clashes:
+        raise ValueError(
+            f"Two runs in {source_dir} would both be saved as {clashes[0]}.parquet. Rename one of them."
+        )
+
     # iterating over the runs in the source folder
     outputs = []
-    for name, source, kind in _find_runs(Path(source_dir)):
+    for name, source, kind in runs:
         final = dest_dir / f"{name}.parquet"
         outputs.append(final)
         if final.exists() and not overwrite:
@@ -203,7 +213,7 @@ def convert_to_parquet(
         )  # temporary: CytoTable chunks and parsl logs
         shutil.rmtree(work, ignore_errors=True)
 
-        # stop any parsl session left from an earlier conversion, then delete the folder it wrote to
+        # stop any parsl session left from an earlier conversion
         _reset_parsl()
 
         # run conversion
@@ -312,17 +322,12 @@ def _find_runs(source_dir: Path) -> list[tuple[str, Path, str]]:
     if not source_dir.is_dir():
         return []
 
-    # set funcction to build output name from the run's path
-    # The name is the run's path below source_dir, joined with "_": PlateA/P1.sqlite gives PlateA_P1.parquet.
     def name(path: Path) -> str:
         parts = path.relative_to(source_dir).parts
         if path.is_file():
             parts = (*parts[:-1], path.stem)
         return "_".join(parts) or source_dir.name
 
-    # find the runs. If there are SQLite files, return them. If there are CSV folders, check that they
-    # have all four tables and that no folder lies inside another, then return them.
-    # If there are .db files but no .sqlite file, raise an error.
     databases = sorted(source_dir.rglob("*.sqlite"))
     if databases:
         return [(name(p), p, "sqlite") for p in databases]
@@ -331,33 +336,30 @@ def _find_runs(source_dir: Path) -> list[tuple[str, Path, str]]:
             f"CytoTable reads SQLite files only with the .sqlite extension. Rename the .db files in {source_dir}."
         )
 
-    # sort folders by their path, so a folder inside another comes after it.
-    # Check that each folder has all four tables and that no folder lies inside another.
+    # sorted, so runs are converted and listed in the same order every time
     folders = sorted(
         {p.parent for p in source_dir.rglob("*.csv") if p.stem.lower() == "image"}
     )
 
-    # iterate each folder, check that it has all four tables and that no other folder is inside it.
     for folder in folders:
         # set found and missing tables. The CSV preset finds tables by their file name without
         # the extension, in any case.
         found = {p.stem.lower() for p in folder.glob("*.csv")}
         missing = [f"{t.capitalize()}.csv" for t in CSV_TABLES if t not in found]
 
-        # raise an error if a table is missing or if another run is in a subfolder.
+        # raise an error if a table is missing
         if missing:
             raise ValueError(
                 f"{folder} has Image.csv but no {', '.join(missing)} (CellProfiler ExportToSpreadsheet)."
             )
 
-        # raise an error if another run is in a subfolder. CytoTable reads subfolders too, 
+        # raise an error if another run is in a subfolder. CytoTable reads subfolders too,
         # so the two runs would be mixed.
         if any(other != folder and folder in other.parents for other in folders):
             raise ValueError(
                 f"{folder} holds a CellProfiler run and another run in a subfolder. Give each run its own folder."
             )
 
-    # reeturn the list of runs
     return [(name(f), f, "csv") for f in folders]
 
 

@@ -227,6 +227,17 @@ class SqlitePresetTests(unittest.TestCase):
             self.assertEqual([p.name for p in paths], ["P1.parquet", "P2.parquet", "PlateC_P1.parquet"])
             self.assertEqual(sorted(p.name for p in (tmp / "out").iterdir()), [p.name for p in paths])
 
+    def test_two_runs_with_the_same_file_name_are_rejected_before_any_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            raw = tmp / "raw"
+            for path in (raw / "A" / "B_C.sqlite", raw / "A_B" / "C.sqlite"):
+                path.parent.mkdir(parents=True)
+                write_sqlite(path, make_tables())
+            with self.assertRaisesRegex(ValueError, "A_B_C.parquet"):
+                convert_to_parquet(raw, tmp / "out", progress=quiet)
+            self.assertEqual(list((tmp / "out").glob("*.parquet")), [])
+
     def test_a_db_file_is_rejected_with_a_rename_hint(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
