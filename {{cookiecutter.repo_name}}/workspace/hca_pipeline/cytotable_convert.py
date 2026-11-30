@@ -119,7 +119,8 @@ def parquet_dir(analysis_dir: Path) -> Path:
     Returns
     -------
     Path
-        ``<analysis_dir>/outputs/parquet``. The data-QC notebook reads its input from here.
+        ``<analysis_dir>/outputs/parquet``. The data-QC and samples-retrieval notebooks read
+        their input from here.
     """
     return Path(analysis_dir) / "outputs" / "parquet"
 

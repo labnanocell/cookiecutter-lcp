@@ -144,6 +144,7 @@ def _(Path, mo, print):
         discover_single_cell_inputs,
         read_cellprofiler_csvs,
         read_cellprofiler_sqlite,
+        select_single_cell_input,
         write_parquet_protected,
         write_csv_protected,
         write_summary_table_protected,
@@ -157,6 +158,7 @@ def _(Path, mo, print):
         read_platemap_layout,
     )
     from hca_pipeline.feature_select import infer_feature_cols
+    from hca_pipeline.cytotable_convert import parquet_dir
 
     mo.callout(
         mo.md(
@@ -179,10 +181,12 @@ def _(Path, mo, print):
         ensure_core_metadata,
         infer_feature_cols,
         norm_well,
+        parquet_dir,
         read_barcode_platemap,
         read_cellprofiler_csvs,
         read_cellprofiler_sqlite,
         read_platemap_layout,
+        select_single_cell_input,
         validate_configuration,
         write_csv_protected,
         write_parquet_protected,
@@ -349,11 +353,12 @@ def _(
 
 
 @app.cell
-def _(EXPERIMENT_ID, REPO_ROOT, mo):
+def _(EXPERIMENT_ID, REPO_ROOT, mo, parquet_dir):
     WORKSPACE_DIR = REPO_ROOT / "workspace"
     ANALYSIS_DIR = WORKSPACE_DIR / "analysis" / EXPERIMENT_ID
     PROFILES_DIR = WORKSPACE_DIR / "profiles" / EXPERIMENT_ID
     DB_ROOT = WORKSPACE_DIR / "backend" / EXPERIMENT_ID
+    PARQUET_DIR = parquet_dir(ANALYSIS_DIR)  # written by NB00
 
     OUTPUT_DIR = ANALYSIS_DIR / "outputs"
     RESULTS_DIR = ANALYSIS_DIR / "results"
@@ -384,6 +389,7 @@ def _(EXPERIMENT_ID, REPO_ROOT, mo):
         FIGS_DIR,
         OUTPUT_CSV,
         OUTPUT_PARQUET,
+        PARQUET_DIR,
         RESULTS_DIR,
         WORKSPACE_DIR,
     )
@@ -394,34 +400,31 @@ def _(mo):
     mo.md(r"""
     ## 2 — Locate and validate the experiment input
 
-    The notebook automatically recognizes CellProfiler SQLite databases
+    The notebook reads the Parquet files written by NB00 in
+    `analysis/<EXPERIMENT_ID>/outputs/parquet/`: the same cells data QC (NB01)
+    labelled, so every QC label finds its cell. Without NB00 output it falls back
+    to raw input in `backend/<EXPERIMENT_ID>/`: CellProfiler SQLite databases
     (`.db`, `.sqlite`, `.sqlite3`), a merged single-cell CSV, a set of
-    CellProfiler table CSVs, or an existing NB01 parquet checkpoint.
-
-    Not finding the parquet is **normal on the first run**. Raw SQLite/CSV
-    inputs are preferred; the parquet is used only when no raw input exists.
+    CellProfiler table CSVs, or this notebook's own earlier parquet checkpoint.
     """)
     return
 
 
 @app.cell
-def _(DB_ROOT, OUTPUT_PARQUET, discover_single_cell_inputs, mo):
+def _(
+    DB_ROOT,
+    OUTPUT_PARQUET,
+    PARQUET_DIR,
+    discover_single_cell_inputs,
+    mo,
+    select_single_cell_input,
+):
     DISCOVERED_INPUTS = discover_single_cell_inputs(
         DB_ROOT,
         previous_parquet=OUTPUT_PARQUET,
+        converted_dir=PARQUET_DIR,
     )
-    if DISCOVERED_INPUTS["sqlite"]:
-        INPUT_KIND = "sqlite"
-        INPUT_PATHS = DISCOVERED_INPUTS["sqlite"]
-    elif DISCOVERED_INPUTS["csv"]:
-        INPUT_KIND = "csv"
-        INPUT_PATHS = DISCOVERED_INPUTS["csv"]
-    elif DISCOVERED_INPUTS["parquet"]:
-        INPUT_KIND = "parquet"
-        INPUT_PATHS = DISCOVERED_INPUTS["parquet"]
-    else:
-        INPUT_KIND = None
-        INPUT_PATHS = []
+    INPUT_KIND, INPUT_PATHS = select_single_cell_input(DISCOVERED_INPUTS)
 
     _parquet_status = (
         f"found: `{OUTPUT_PARQUET.name}`"
@@ -433,6 +436,7 @@ def _(DB_ROOT, OUTPUT_PARQUET, discover_single_cell_inputs, mo):
         f"""
         ### Input discovery
 
+        - NB00 Parquet files: **{len(DISCOVERED_INPUTS['converted'])}**
         - SQLite databases: **{len(DISCOVERED_INPUTS['sqlite'])}**
         - CSV files: **{len(DISCOVERED_INPUTS['csv'])}**
         - Previous parquet: **{_parquet_status}**
@@ -446,7 +450,8 @@ def _(DB_ROOT, OUTPUT_PARQUET, discover_single_cell_inputs, mo):
         INPUT_KIND is None,
         mo.callout(
             mo.md(
-                f"No supported input was found in `{DB_ROOT}`. Add a CellProfiler "
+                f"No NB00 Parquet files in `{PARQUET_DIR}` and no raw input in `{DB_ROOT}`. "
+                "Run NB00 (`00_convert_to_parquet.py`), or add a CellProfiler "
                 "SQLite database (`.db`, `.sqlite`, `.sqlite3`), a merged profile CSV, "
                 "or the four `Per_*` CSV tables, then rerun this cell."
             ),
@@ -649,7 +654,12 @@ def _(
     print("LOADING SINGLE-CELL PROFILES")
     print("═" * 72)
     try:
-        if INPUT_KIND == "sqlite":
+        if INPUT_KIND == "converted":
+            # same cells, columns and values as read_cellprofiler_sqlite (tests/test_cytotable_convert.py)
+            _raw_profiles = pd.concat(
+                [pd.read_parquet(_path) for _path in INPUT_PATHS], ignore_index=True, sort=False
+            )
+        elif INPUT_KIND == "sqlite":
             _plate_frames = []
             for _index, _path in enumerate(INPUT_PATHS, start=1):
                 print(f"[{_index}/{len(INPUT_PATHS)}] {_path.name}")

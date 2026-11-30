@@ -129,7 +129,7 @@ def _(REPO_ROOT, experiment_id_input, mo, overwrite_input, parquet_dir):
     OVERWRITE = bool(overwrite_input.value)
     DB_ROOT = REPO_ROOT / "workspace" / "backend" / EXPERIMENT_ID
     ANALYSIS_DIR = REPO_ROOT / "workspace" / "analysis" / EXPERIMENT_ID
-    PARQUET_DIR = parquet_dir(ANALYSIS_DIR)  # the folder NB01 reads
+    PARQUET_DIR = parquet_dir(ANALYSIS_DIR)  # read by NB01 and NB04
     RESULTS_DIR = ANALYSIS_DIR / "results" / "parquet_conversion"
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -139,7 +139,7 @@ def _(REPO_ROOT, experiment_id_input, mo, overwrite_input, parquet_dir):
             | Setting | Value |
             |---|---|
             | Raw CellProfiler input | `{DB_ROOT}` |
-            | Parquet output (read by NB01) | `{PARQUET_DIR}` |
+            | Parquet output (read by NB01 and NB04) | `{PARQUET_DIR}` |
             | Overwrite existing outputs | {OVERWRITE} |
             """
         ),

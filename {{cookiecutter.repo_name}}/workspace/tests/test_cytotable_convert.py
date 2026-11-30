@@ -20,7 +20,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from hca_pipeline.cytotable_convert import convert_to_parquet, parquet_dir, read_qc_columns
-from hca_pipeline.io import read_cellprofiler_sqlite
+from hca_pipeline.io import discover_single_cell_inputs, read_cellprofiler_sqlite, select_single_cell_input
 
 KEYS = ["ImageNumber", "Cells_Number_Object_Number"]
 
@@ -589,6 +589,52 @@ class ReadQcColumnsTests(unittest.TestCase):
         )
         self.assertEqual(len(table), 54)
         self.assertTrue(table["Nuclei_Intensity_IntegratedIntensity_Hoechst"].iloc[:27].isna().all())
+
+
+class SamplesRetrievalInputTests(unittest.TestCase):
+    """Which input the samples-retrieval notebook (NB04) reads: NB00 Parquet first, raw input as fallback."""
+
+    def test_nb00_parquet_is_chosen_over_raw_input_and_holds_every_cell_of_every_plate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            raw = sqlite_folder(tmp, "P1", "P2")
+            converted = convert_to_parquet(raw, parquet_dir(tmp / "analysis"), progress=quiet)
+            previous = tmp / "single_cell_profiles_qc.parquet"
+            previous.touch()
+            kind, paths = select_single_cell_input(
+                discover_single_cell_inputs(raw, previous_parquet=previous, converted_dir=parquet_dir(tmp / "analysis"))
+            )
+            self.assertEqual(kind, "converted")
+            self.assertEqual(paths, converted)
+            # NB04 reads each file with pd.read_parquet; each must equal the raw SQLite reader
+            for path in paths:
+                expected = read_cellprofiler_sqlite(raw / f"{path.stem}.sqlite", progress=quiet)
+                assert_same_cells(self, pd.read_parquet(path), expected)
+
+    def test_raw_sqlite_is_used_when_nb00_has_not_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            raw = sqlite_folder(tmp, "P1")
+            kind, paths = select_single_cell_input(
+                discover_single_cell_inputs(raw, converted_dir=parquet_dir(tmp / "analysis"))  # folder missing
+            )
+            self.assertEqual((kind, paths), ("sqlite", [raw / "P1.sqlite"]))
+
+    def test_fallback_order_is_csv_then_previous_parquet_then_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            raw, previous = tmp / "raw", tmp / "single_cell_profiles_qc.parquet"
+            raw.mkdir()
+            previous.touch()
+            (raw / "cells.csv").touch()
+            self.assertEqual(select_single_cell_input(discover_single_cell_inputs(raw, previous_parquet=previous))[0], "csv")
+            (raw / "cells.csv").unlink()
+            self.assertEqual(
+                select_single_cell_input(discover_single_cell_inputs(raw, previous_parquet=previous)),
+                ("parquet", [previous]),
+            )
+            previous.unlink()
+            self.assertEqual(select_single_cell_input(discover_single_cell_inputs(raw, previous_parquet=previous)), (None, []))
 
 
 class LocationTests(unittest.TestCase):
