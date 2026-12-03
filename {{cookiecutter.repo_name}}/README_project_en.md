@@ -98,8 +98,11 @@ References: [CellProfiler](https://github.com/CellProfiler/CellProfiler) and
 `harmonypy` 2.x must be built from source on Windows. Install the **Desktop
 development with C++** workload and the **ClangCL** toolset through Visual
 Studio Installer, then run `scripts\install_windows.bat` from Command Prompt.
-The wrapper selects the `Visual Studio 18 2026` generator, installs the Pixi
-environment, and verifies the `harmonypy` and `inmoose` imports.
+The wrapper detects Visual Studio/Build Tools 2022 or 2026, selects the corresponding generator, installs the Pixi
+environment, and verifies the `harmonypy` and `inmoose` imports. For later use
+from Git Bash, invoke Pixi through `bash scripts/pixi_windows.sh ...`; for
+example, `bash scripts/pixi_windows.sh run marimo edit <notebook>`. This keeps
+the build configuration available if Pixi needs to rebuild Harmony.
 
 | Category | Tools / Libraries |
 |-----------|------------------|

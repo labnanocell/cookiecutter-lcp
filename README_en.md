@@ -132,16 +132,24 @@ C++**, including the **ClangCL** toolset, then run from Command Prompt:
 scripts\install_windows.bat
 ```
 
-The wrapper selects `CMAKE_GENERATOR="Visual Studio 18 2026"` and
+The installer automatically detects Visual Studio/Build Tools 2022 or 2026,
+selects the corresponding CMake generator and
 `CMAKE_GENERATOR_TOOLSET=ClangCL`, installs the environment, and verifies the
-`harmonypy` and `inmoose` imports. The equivalent manual diagnostic is:
+`harmonypy` and `inmoose` imports. Because `pixi run` may also synchronize and
+rebuild packages, use the wrapper matching your terminal for later commands:
+
+```bash
+# Git Bash
+bash scripts/pixi_windows.sh run marimo edit workspace/analysis/$EXP/analysis/01_samples_retrieval.py
+```
 
 ```bat
-set CMAKE_GENERATOR=Visual Studio 18 2026
-set CMAKE_GENERATOR_TOOLSET=ClangCL
-pixi install
-pixi run python -c "import harmonypy, inmoose; print('harmonypy', harmonypy.__version__); print('inmoose imported')"
+rem Command Prompt
+scripts\pixi_windows.bat run marimo edit workspace\analysis\%EXP%\analysis\01_samples_retrieval.py
 ```
+
+The wrappers only supply Harmony's build configuration and forward every other
+argument to Pixi; they do not activate or reuse Conda environments.
 
 ### Usage
 
