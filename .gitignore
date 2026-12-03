@@ -16,6 +16,18 @@ cookiecutter_test/
 **/.ipynb_checkpoints/
 
 # IDE/OS
+.claude/
 .vscode/
 .idea/
 Thumbs.db
+
+# local run outputs: they hold absolute paths (user name) and do not belong in the template
+**/__marimo__/
+{{cookiecutter.repo_name}}/workspace/analysis/*/results/
+
+#ignore graphify files
+graphify-out/ 
+
+# ignore large files
+*.csv
+*.parquet

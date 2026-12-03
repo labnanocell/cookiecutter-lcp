@@ -20,22 +20,33 @@ import pandas as pd
 
 
 SQLITE_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
+MERGED_PARQUET = "all_plates.parquet"  # NB00's optional merged table, next to the per-plate files
+
+
+def converted_files(folder: Path) -> list[Path]:
+    """Return the NB00 Parquet files to read: the merged table if NB00 made one, else one file per plate."""
+    folder = Path(folder)
+    merged = folder / MERGED_PARQUET
+    return [merged] if merged.is_file() else sorted(folder.glob("*.parquet"))
 
 
 def discover_single_cell_inputs(
     backend_dir: Path,
     *,
     previous_parquet: Path | None = None,
+    converted_dir: Path | None = None,
 ) -> dict[str, list[Path]]:
-    """Discover supported NB01 inputs without treating absent outputs as errors.
+    """Discover supported samples-retrieval inputs without treating absent outputs as errors.
 
-    SQLite databases and CellProfiler CSV exports are raw inputs.  A parquet
-    produced by an earlier NB01 run is an optional resume source; its absence
-    is the normal state on a first run.
+    ``converted`` lists the Parquet files written by NB00 in ``converted_dir`` (see
+    :func:`converted_files`). SQLite databases and CellProfiler CSV exports in ``backend_dir`` are
+    raw inputs. A parquet produced by an earlier samples-retrieval run is an optional resume
+    source; its absence is the normal state on a first run.
     """
     backend_dir = Path(backend_dir)
     files = sorted(p for p in backend_dir.iterdir() if p.is_file()) if backend_dir.is_dir() else []
     discovered = {
+        "converted": converted_files(converted_dir) if converted_dir is not None else [],
         "sqlite": [p for p in files if p.suffix.lower() in SQLITE_SUFFIXES],
         "csv": [p for p in files if p.suffix.lower() == ".csv"],
         "parquet": [],
@@ -43,6 +54,20 @@ def discover_single_cell_inputs(
     if previous_parquet is not None and Path(previous_parquet).is_file():
         discovered["parquet"] = [Path(previous_parquet)]
     return discovered
+
+
+def select_single_cell_input(discovered: dict[str, list[Path]]) -> tuple[str | None, list[Path]]:
+    """Pick one input kind from :func:`discover_single_cell_inputs`.
+
+    NB00 Parquet comes first: it holds the same cells data QC labelled, so every QC label
+    finds its cell. Raw SQLite and CSV follow for experiments without NB00 output; the
+    earlier samples-retrieval parquet is the last resort. Returns ``(None, [])`` if nothing
+    was found.
+    """
+    for kind in ("converted", "sqlite", "csv", "parquet"):
+        if discovered.get(kind):
+            return kind, discovered[kind]
+    return None, []
 
 
 def _read_cellprofiler_tables(
