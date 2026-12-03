@@ -10,22 +10,23 @@ if [[ ! -x "$vswhere" ]]; then
   exit 1
 fi
 
-vs_version="$("$vswhere" -latest -products '*' \
-  -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
-            Microsoft.VisualStudio.Component.VC.Llvm.Clang \
-            Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset \
-  -property installationVersion | tr -d '\r')"
+# Query one component per vswhere call: a single query listing several
+# -requires IDs found no instance on a VS 2022 machine that has all of them.
+vs_component_version() {
+  "$vswhere" -latest -products '*' -requires "Microsoft.VisualStudio.Component.$1" \
+    -property installationVersion | tr -d '\r'
+}
 
-if [[ -z "$vs_version" ]]; then
-  vs_cpp_only="$("$vswhere" -latest -products '*' \
-    -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
-    -property installationVersion | tr -d '\r')"
-  if [[ -n "$vs_cpp_only" ]]; then
-    echo "Error: Visual Studio C++ Build Tools were found, but ClangCL is not installed." >&2
-    echo "In the Visual Studio Installer, add \"C++ Clang Compiler for Windows\" and" >&2
-    echo "\"MSBuild support for LLVM (clang-cl) toolset\" to the C++ desktop workload." >&2
-    exit 1
-  fi
+vs_version="$(vs_component_version VC.Tools.x86.x64)"
+clang_version="$(vs_component_version VC.Llvm.Clang)"
+clangcl_version="$(vs_component_version VC.Llvm.ClangToolset)"
+
+# ClangCL must belong to the same installation as the C++ tools.
+if [[ -n "$vs_version" && ( "$clang_version" != "$vs_version" || "$clangcl_version" != "$vs_version" ) ]]; then
+  echo "Error: Visual Studio C++ Build Tools $vs_version were found, but ClangCL is not installed in them." >&2
+  echo "In the Visual Studio Installer, add \"C++ Clang Compiler for Windows\" and" >&2
+  echo "\"MSBuild support for LLVM (clang-cl) toolset\" to the C++ desktop workload." >&2
+  exit 1
 fi
 
 vs_major="${vs_version%%.*}"
