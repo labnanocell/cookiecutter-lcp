@@ -458,6 +458,25 @@ def expected_cells(plate: int, n_images: int = 4, cells_per_image: int = 5) -> p
     )
 
 
+def make_renumbered_run(plate: int = 1) -> dict[str, pd.DataFrame]:
+    """Make one run whose nuclei were filtered and numbered again (issue #22).
+
+    Such a pipeline finds ``NucleiWithBorders``, drops the nuclei that touch the image edge and numbers
+    the rest again as ``Nuclei``. It makes the cytoplasm from ``NucleiWithBorders``, so
+    ``Cytoplasm_Parent_NucleiWithBorders`` holds the number from before the filter. Here nucleus 1
+    touched the edge in every image, so ``Nuclei`` k was ``NucleiWithBorders`` k + 1.
+
+    The values are those of :func:`make_labelled_run`, so a correct join keeps ``expected_cells(plate)``.
+    A join of the old number to ``Nuclei_Number_Object_Number`` gives each cell another cell's nucleus.
+    """
+    tables = {name: frame.copy() for name, frame in make_labelled_run(plate).items()}
+    nuclei, cytoplasm = tables["Per_Nuclei"], tables["Per_Cytoplasm"]
+    nuclei["Nuclei_Parent_NucleiWithBorders"] = nuclei["Nuclei_Number_Object_Number"] + 1
+    new = cytoplasm.pop("Cytoplasm_Parent_Nuclei")
+    cytoplasm["Cytoplasm_Parent_NucleiWithBorders"] = new.where(new == 0, new + 1)  # 0 means "no parent"
+    return tables
+
+
 def make_lcp_run() -> dict[str, pd.DataFrame]:
     """Make one run shaped like the export of the published LCP pipeline.
 
@@ -609,6 +628,67 @@ class JoinCorrectnessTests(unittest.TestCase):
                     self.assertIn(column, table.columns)
 
 
+class RenumberedNucleiTests(unittest.TestCase):
+    """Each cytoplasm gets its own nucleus when the nuclei were filtered and numbered again (issue #22).
+
+    Every test runs through the pandas reader and through the conversion with CytoTable and with DuckDB,
+    for SQLite and CSV output.
+    """
+
+    def routes(self, tables: dict[str, pd.DataFrame]):
+        """Yield (route name, function that returns the joined table) for one run written as ``tables``."""
+        def convert(kind, duckdb):
+            with tempfile.TemporaryDirectory() as tmp:
+                write_run(kind, Path(tmp) / "raw", "Plate1", tables)
+                with mock.patch.object(cytotable_convert, "USE_DUCKDB", duckdb):
+                    (path,) = convert_to_parquet(Path(tmp) / "raw", Path(tmp) / "out", chunk_size=3, progress=quiet)
+                return pq.read_table(path).to_pandas()
+
+        def pandas_reader():
+            with tempfile.TemporaryDirectory() as tmp:
+                write_sqlite(Path(tmp) / "Plate1.sqlite", tables)
+                return read_cellprofiler_sqlite(Path(tmp) / "Plate1.sqlite", progress=quiet)
+
+        yield "pandas reader", pandas_reader
+        for duckdb in (True,) if sys.platform == "win32" else (False, True):  # CytoTable cannot run on Windows
+            for kind in ("sqlite", "csv"):
+                yield f"{'DuckDB' if duckdb else 'CytoTable'}, {kind}", lambda k=kind, d=duckdb: convert(k, d)
+
+    def test_each_cytoplasm_is_joined_to_its_own_nucleus(self):
+        for route, read in self.routes(make_renumbered_run()):
+            with self.subTest(route=route):
+                table = read()
+                got = table[["ImageNumber", "Cells_Number_Object_Number", "Nuclei_Number_Object_Number"]]
+                got = got.set_axis(["ImageNumber", "cell", "nucleus"], axis=1)
+                got = got.sort_values(["ImageNumber", "cell"]).reset_index(drop=True).astype("int64")
+                pd.testing.assert_frame_equal(got, expected_cells(1))
+                base = 1_000_000 + table["ImageNumber"] * 1_000
+                np.testing.assert_array_equal(table["Nuclei_Intensity_MeanIntensity_DNA"],
+                                              base + table["Nuclei_Number_Object_Number"])
+                np.testing.assert_array_equal(table["Cytoplasm_AreaShape_Area"],
+                                              base + table["Cells_Number_Object_Number"])
+
+    def test_a_run_without_a_cytoplasm_nucleus_link_is_refused(self):
+        no_parent = make_renumbered_run()
+        no_parent["Per_Cytoplasm"] = no_parent["Per_Cytoplasm"].drop(columns="Cytoplasm_Parent_NucleiWithBorders")
+        # the old number alone cannot be matched: the nuclei table does not say which new nucleus it became
+        no_old_number = make_renumbered_run()
+        no_old_number["Per_Nuclei"] = no_old_number["Per_Nuclei"].drop(columns="Nuclei_Parent_NucleiWithBorders")
+        for label, tables in {"no parent nucleus": no_parent, "no old number in nuclei": no_old_number}.items():
+            for route, read in self.routes(tables):
+                with self.subTest(run=label, route=route), self.assertRaisesRegex(ValueError, "nucleus"):
+                    read()
+
+    def test_two_nuclei_with_the_same_old_number_are_refused(self):
+        tables = make_renumbered_run()
+        nuclei = tables["Per_Nuclei"]
+        nuclei.loc[(nuclei["ImageNumber"] == 1) & (nuclei["Nuclei_Number_Object_Number"] == 2),
+                   "Nuclei_Parent_NucleiWithBorders"] = 2  # nucleus 1 of image 1 also has old number 2
+        for route, read in self.routes(tables):
+            with self.subTest(route=route), self.assertRaises(ValueError):
+                read()
+
+
 class NoLitterTests(unittest.TestCase):
     """The conversion leaves no files outside the output folder."""
 
@@ -663,6 +743,8 @@ class DuckdbMatchesCytotableTests(unittest.TestCase):
             "db file": lambda raw: write_sqlite(raw / "250123_Plate_1.db", make_tables()),
             "LCP pipeline, sqlite": lambda raw: write_run("sqlite", raw, "Plate1", make_lcp_run()),
             "LCP pipeline, csv": lambda raw: write_run("csv", raw, "Plate1", make_lcp_run()),
+            "renumbered nuclei, sqlite": lambda raw: write_run("sqlite", raw, "Plate1", make_renumbered_run()),
+            "renumbered nuclei, csv": lambda raw: write_run("csv", raw, "Plate1", make_renumbered_run()),
         }
         for label, write in runs.items():
             with self.subTest(run=label), tempfile.TemporaryDirectory() as tmp:
