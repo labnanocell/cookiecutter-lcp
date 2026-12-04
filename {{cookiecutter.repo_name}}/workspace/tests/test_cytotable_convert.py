@@ -16,11 +16,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 
+from hca_pipeline import cytotable_convert
 from hca_pipeline.cytotable_convert import (
     convert_to_parquet,
     find_runs,
@@ -599,6 +602,38 @@ class ImportWithoutParslTests(unittest.TestCase):
         workspace = Path(__file__).resolve().parents[1]
         result = subprocess.run([sys.executable, "-c", code], check=False, cwd=workspace, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+@unittest.skipIf(sys.platform == "win32", "CytoTable cannot run on Windows; there the other tests check DuckDB")
+class DuckdbMatchesCytotableTests(unittest.TestCase):
+    """DuckDB, used on Windows, writes the same table as CytoTable (issue #20).
+
+    On Windows every other test in this file runs through DuckDB, so this test is the link between the two.
+    """
+
+    def convert(self, raw: Path, out: Path, duckdb: bool) -> pa.Table:
+        with mock.patch.object(cytotable_convert, "USE_DUCKDB", duckdb):
+            (path,) = convert_to_parquet(raw, out, chunk_size=3, progress=quiet)
+        return pq.read_table(path)
+
+    def test_both_give_the_same_columns_types_and_values(self):
+        runs = {
+            "sqlite": lambda raw: write_run("sqlite", raw, "Plate1", make_labelled_run(1)),
+            "csv": lambda raw: write_run("csv", raw, "Plate1", make_labelled_run(1)),
+            "csv without image quality": lambda raw: write_spreadsheets(raw / "exp", make_tables(), quality=False),
+            "db file": lambda raw: write_sqlite(raw / "250123_Plate_1.db", make_tables()),
+        }
+        for label, write in runs.items():
+            with self.subTest(run=label), tempfile.TemporaryDirectory() as tmp:
+                raw = Path(tmp) / "raw"
+                raw.mkdir()
+                write(raw)
+                cyto = self.convert(raw, Path(tmp) / "cytotable", duckdb=False)
+                duck = self.convert(raw, Path(tmp) / "duckdb", duckdb=True)
+                # names, order and types; CytoTable's file metadata names CytoTable as the producer
+                self.assertEqual(duck.schema, cyto.schema.remove_metadata())
+                order = [("ImageNumber", "ascending"), ("Cells_Number_Object_Number", "ascending")]
+                self.assertTrue(duck.sort_by(order).equals(cyto.sort_by(order)))
 
 
 class OverwritePolicyTests(unittest.TestCase):

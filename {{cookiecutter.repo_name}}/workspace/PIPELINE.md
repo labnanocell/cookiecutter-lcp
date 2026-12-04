@@ -110,6 +110,11 @@ already exists is kept unless **Overwrite existing outputs** is on.
 The notebook makes one call, `convert_to_parquet(DB_ROOT, PARQUET_DIR, overwrite=...)` from
 `hca_pipeline.cytotable_convert`, which holds the only `cytotable.convert` call.
 
+**Windows:** CytoTable does not run on Windows, because its task runner, Parsl, cannot be imported there
+(issue #20). On Windows, `convert_to_parquet` converts with DuckDB instead. DuckDB reads the tables with the
+same readers, gives the columns CytoTable's names and order, and runs the same join, so the Parquet file
+has the same columns, types and values. A test compares the two on Linux and macOS.
+
 - **Plate name:** the plate column holds the run's name, i.e. the raw file or folder name
   (`250123_142801_Plate_1.sqlite` → `250123_142801_Plate_1`), not CellProfiler's own value, which is
   often the same (`Plate_1`) in every run. `barcode_platemap.csv` must use these names.
