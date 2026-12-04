@@ -12,11 +12,20 @@ if not exist "%VSWHERE%" (
 rem Query one component per vswhere call: a single query listing several
 rem -requires IDs found no instance on a VS 2022 machine that has all of them.
 set "VS_VERSION="
-for /f "tokens=*" %%I in ('"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion') do set "VS_VERSION=%%I"
+for /f "tokens=*" %%I in ('"%VSWHERE%" -all -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion') do set "VS_VERSION=%%I"
 set "CLANG_VERSION="
 for /f "tokens=*" %%I in ('"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationVersion') do set "CLANG_VERSION=%%I"
 set "CLANGCL_VERSION="
 for /f "tokens=*" %%I in ('"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset -property installationVersion') do set "CLANGCL_VERSION=%%I"
+
+rem vswhere needs -all to include incomplete installations, which CMake ignores.
+set "VS_COMPLETE="
+for /f "tokens=*" %%I in ('"%VSWHERE%" -all -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property isComplete') do set "VS_COMPLETE=%%I"
+if "%VS_COMPLETE%"=="0" (
+  echo Error: the Visual Studio %VS_VERSION% installation is incomplete. 1>&2
+  echo Open the Visual Studio Installer and choose Continue, or More and then Repair. 1>&2
+  exit /b 1
+)
 
 rem ClangCL must belong to the same installation as the C++ tools.
 if defined VS_VERSION if not "%CLANG_VERSION%|%CLANGCL_VERSION%"=="%VS_VERSION%|%VS_VERSION%" (
@@ -37,6 +46,9 @@ if not defined CMAKE_GENERATOR (
 )
 
 set "CMAKE_GENERATOR_TOOLSET=ClangCL"
+
+rem Keep harmonypy's persistent build directory separate for each VS major version.
+set "SKBUILD_BUILD_DIR=%LOCALAPPDATA%\harmonypy-build\vs%VS_MAJOR%\{wheel_tag}"
 
 echo Using %CMAKE_GENERATOR% with %CMAKE_GENERATOR_TOOLSET%
 pixi %*
