@@ -124,33 +124,68 @@ Referências: [CellProfiler](https://github.com/CellProfiler/CellProfiler) e
 
 ### Harmony no Windows
 
-O `harmonypy` 2.x não fornece wheel para Windows, portanto o `pixi install`
-precisa compilá-lo. No Visual Studio Installer, instale **Desenvolvimento para
-desktop com C++**, incluindo o toolset **ClangCL**, e execute no Prompt de
-Comando:
+Confira a versão com `pixi --version`. Use o Pixi **0.85 ou mais recente**.
+Para atualizar uma versão antiga, execute `pixi self-update`.
+
+No Windows, a instalação compila o `harmonypy` 2.x a partir do código-fonte.
+No Visual Studio Installer, instale **Desenvolvimento para desktop com C++**
+e selecione estes dois componentes:
+
+- **C++ Clang Compiler for Windows**
+- **MSBuild support for LLVM (clang-cl) toolset**
+
+Na raiz do projeto, execute no Prompt de Comando:
 
 ```bat
 scripts\install_windows.bat
 ```
 
-O script detecta automaticamente Visual Studio/Build Tools 2022 ou 2026,
-configura o gerador CMake correspondente e `CMAKE_GENERATOR_TOOLSET=ClangCL`,
-instala o ambiente e confirma os imports de
-`harmonypy` e `inmoose`. Como o `pixi run` também pode sincronizar e reconstruir
-pacotes, use o wrapper correspondente ao terminal nos comandos posteriores:
+O instalador detecta Visual Studio/Build Tools 2022 ou 2026 e exibe
+`Using Visual Studio … with ClangCL`. Com o lock do projeto, as duas últimas
+linhas esperadas são `harmonypy 2.1.0` e `inmoose imported`.
+
+> **No dia a dia, use `scripts\pixi_windows.bat` no lugar de `pixi` no
+> Prompt de Comando.** No Git Bash, use `bash scripts/pixi_windows.sh`.
+> Até `pixi run` pode sincronizar o ambiente e recompilar o Harmony.
 
 ```bash
 # Git Bash
-bash scripts/pixi_windows.sh run marimo edit workspace/analysis/$EXP/analysis/01_samples_retrieval.py
+bash scripts/pixi_windows.sh run marimo edit workspace/analysis/$EXP/analysis/00_convert_to_parquet.py
 ```
 
 ```bat
 rem Prompt de Comando
-scripts\pixi_windows.bat run marimo edit workspace\analysis\%EXP%\analysis\01_samples_retrieval.py
+scripts\pixi_windows.bat run marimo edit workspace\analysis\%EXP%\analysis\00_convert_to_parquet.py
 ```
 
-Os wrappers apenas fornecem a configuração de compilação do Harmony e repassam
-todos os demais argumentos ao Pixi; não ativam nem reutilizam ambientes Conda.
+#### Problemas comuns
+
+| Erro | Solução |
+| --- | --- |
+| `failed to fetch conda-pypi mapping` | Verifique a conexão e tente de novo. Mantenha o `conda-pypi-map` habilitado. |
+| Conflito de `botocore` com `python-dateutil` | Se o Pixi for anterior à versão 0.85, execute `pixi self-update`. |
+| `ClangCL is not installed` | Instale os dois componentes do Clang listados acima. |
+| `installation is incomplete` ou `could not find any instance of Visual Studio` | No Visual Studio Installer, escolha **Continuar** ou **Mais → Reparar**. |
+| `Does not match the generator used previously` | Apague a pasta de compilação antiga `C:\tmp\harmonypy-build` e rode o instalador novamente. |
+| `download failed!` ao baixar o Armadillo | Tente novamente. Se a rede bloquear o SourceForge, use o procedimento abaixo. |
+
+Com o arquivo `armadillo-14.2.2.tar.xz` disponível localmente, extraia-o em
+`C:\deps` e rode o instalador no mesmo Prompt de Comando:
+
+```bat
+mkdir C:\deps
+tar -xf armadillo-14.2.2.tar.xz -C C:\deps
+set "CMAKE_ARGS=-DFETCHCONTENT_SOURCE_DIR_ARMADILLO=C:/deps/armadillo-14.2.2"
+scripts\install_windows.bat
+```
+
+### Atualizar um projeto antigo
+
+1. Crie um projeto novo com `pixi exec cruft create https://github.com/labnanocell/cookiecutter-lcp`.
+2. Em `workspace/`, copie as pastas de cada experimento para os mesmos caminhos no projeto novo: `metadata/{EXP}/`, `backend/{EXP}/`, `images/{EXP}/`, `pipelines/{EXP}/`, `analysis/{EXP}/`, `profiles/{EXP}/` e `models/{EXP}/`. Mantenha os originais durante a migração.
+3. Use o `hca_pipeline/`, as pastas `templates/`, os `scripts/` e os arquivos `pixi.*` do projeto novo.
+4. Para os experimentos que ainda vão ser analisados, use os notebooks novos de `workspace/analysis/templates/` na pasta de análise do experimento e rode a partir do NB00 (`00_convert_to_parquet.py`).
+5. Só apague o projeto antigo depois de conferir os arquivos copiados e os resultados no projeto novo.
 
 ### Como usar
 

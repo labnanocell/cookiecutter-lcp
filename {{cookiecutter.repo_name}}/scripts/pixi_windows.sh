@@ -13,13 +13,24 @@ fi
 # Query one component per vswhere call: a single query listing several
 # -requires IDs found no instance on a VS 2022 machine that has all of them.
 vs_component_version() {
-  "$vswhere" -latest -products '*' -requires "Microsoft.VisualStudio.Component.$1" \
+  local component="$1"
+  shift
+  "$vswhere" "$@" -latest -products '*' -requires "Microsoft.VisualStudio.Component.$component" \
     -property installationVersion | tr -d '\r'
 }
 
-vs_version="$(vs_component_version VC.Tools.x86.x64)"
+vs_version="$(vs_component_version VC.Tools.x86.x64 -all)"
 clang_version="$(vs_component_version VC.Llvm.Clang)"
 clangcl_version="$(vs_component_version VC.Llvm.ClangToolset)"
+
+# vswhere needs -all to include incomplete installations, which CMake ignores.
+vs_complete="$("$vswhere" -all -latest -products '*' \
+  -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property isComplete | tr -d '\r')"
+if [[ "$vs_complete" == "0" ]]; then
+  echo "Error: the Visual Studio $vs_version installation is incomplete." >&2
+  echo "Open the Visual Studio Installer and choose Continue, or More > Repair." >&2
+  exit 1
+fi
 
 # ClangCL must belong to the same installation as the C++ tools.
 if [[ -n "$vs_version" && ( "$clang_version" != "$vs_version" || "$clangcl_version" != "$vs_version" ) ]]; then
@@ -42,6 +53,9 @@ case "$vs_major" in
 esac
 
 export CMAKE_GENERATOR_TOOLSET="ClangCL"
+
+# Keep harmonypy's persistent build directory separate for each VS major version.
+export SKBUILD_BUILD_DIR="$LOCALAPPDATA\\harmonypy-build\\vs${vs_major}\\{wheel_tag}"
 
 echo "Using $CMAKE_GENERATOR with $CMAKE_GENERATOR_TOOLSET" >&2
 exec pixi "$@"
