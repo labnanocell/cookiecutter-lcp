@@ -144,6 +144,11 @@ def load_cytotable() -> ModuleType:
     see the "spawn" context in place of "fork" while it is imported, then puts multiprocessing back
     as it was.
 
+    CytoTable also memory-maps the Parquet files it reads, and in one step it writes a file over the
+    one it has just read. Windows refuses to overwrite a memory-mapped file ("WinError 1224"), so on
+    Windows this function turns memory mapping off (``CYTOTABLE_ARROW_USE_MEMORY_MAPPING=0``, which
+    CytoTable reads when it is imported) unless that variable is already set.
+
     Returns
     -------
     module
@@ -154,6 +159,7 @@ def load_cytotable() -> ModuleType:
 
         return cytotable
 
+    os.environ.setdefault("CYTOTABLE_ARROW_USE_MEMORY_MAPPING", "0")
     get_context = multiprocessing.get_context
     had_fork_process = hasattr(multiprocessing.context, "ForkProcess")
     if not had_fork_process:
