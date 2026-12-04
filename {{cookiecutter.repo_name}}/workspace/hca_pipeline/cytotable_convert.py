@@ -40,20 +40,25 @@ and an image.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import sqlite3
+import sys
+import warnings
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from pathlib import Path
 
-import cytotable
 import pandas as pd
-import parsl
 import pyarrow as pa
 import pyarrow.parquet as pq
-from parsl.config import Config
-from parsl.errors import NoDataFlowKernelError
-from parsl.executors.threads import ThreadPoolExecutor
 
 from .io import SQLITE_SUFFIXES
+
+# CytoTable and Parsl are imported inside the functions that convert: `import parsl` fails on Windows
+# (issue #20), and the reading helpers below, used by NB01 and NB04, need neither package.
+# On Windows, DuckDB does the conversion instead of CytoTable (see _convert_with_duckdb).
+USE_DUCKDB = sys.platform == "win32"
 
 # CytoTable finds a CSV table by its file name without the extension, in any case.
 CSV_TABLES = ("image", "cells", "cytoplasm", "nuclei")
@@ -184,6 +189,10 @@ def convert_to_parquet(
     The function writes temporary files to ``dest_dir/.cytotable_work_<name>`` and deletes them
     afterwards, also when the conversion fails.
 
+    On Windows, CytoTable cannot run, because its task runner Parsl cannot be imported there. DuckDB
+    then converts each run and writes the same table (same columns, order, types and values; tested
+    in ``tests/test_cytotable_convert.py``). ``chunk_size`` and ``max_threads`` apply only to CytoTable.
+
     Examples
     --------
     >>> convert_to_parquet(Path("workspace/backend/EXP"), Path("workspace/analysis/EXP/outputs/parquet"))
@@ -209,48 +218,16 @@ def convert_to_parquet(
         progress(f"converting {source.name} ({kind}) -> {final.name}")
         work = (
             dest_dir / f".cytotable_work_{name}"
-        )  # temporary: CytoTable chunks and parsl logs
+        )  # temporary: CytoTable chunks and parsl logs, or DuckDB's spill files
         shutil.rmtree(work, ignore_errors=True)
 
-        # stop any parsl session left from an earlier conversion
-        _reset_parsl()
-
-        # run conversion
+        # run conversion; the temporary folder is not needed afterwards, also when the conversion fails
         try:
-            # CytoTable reads SQLite only with the .sqlite extension; give a .db file that name
-            if kind == "sqlite" and source.suffix.lower() != ".sqlite":
-                source = _sqlite_alias(source, work / f"{name}.sqlite")
-            result = cytotable.convert(
-                source_path=str(source),
-                dest_path=str(work / final.name),
-                dest_datatype="parquet",
-                source_datatype=kind,
-                preset=f"cellprofiler_{kind}",
-                joins=(
-                    SQLITE_JOIN.format(plate=_plate_sql(name)) if kind == "sqlite" else _csv_join(source, name)
-                ),
-                chunk_size=chunk_size,
-                # Threads instead of separate processes, so it also works on Windows. Parsl (the task
-                # runner CytoTable uses) writes its logs to the temporary folder, not to ./runinfo.
-                parsl_config=Config(
-                    executors=[
-                        ThreadPoolExecutor(max_threads=max_threads, label="cytotable")
-                    ],
-                    run_dir=str(work / "parsl_run"),
-                ),
-            )
-            # With a join, CytoTable returns the path of the one Parquet file it wrote (a Path, although
-            # its type hint says str; other settings return a list or a dict). The file is in the
-            # temporary folder; move it to its final place.
-            if not isinstance(result, (str, os.PathLike)):
-                raise TypeError(
-                    f"CytoTable returned {type(result).__name__}, expected the path of one Parquet file."
-                )
-            os.replace(result, final)
+            if USE_DUCKDB:
+                _convert_with_duckdb(source, kind, name, final, work)
+            else:
+                _convert_with_cytotable(source, kind, name, final, work, chunk_size, max_threads)
         finally:
-            # stop parsl before deleting the folder it writes to,
-            # then delete the temporary folder. It is not needed after the conversion.
-            _reset_parsl()
             shutil.rmtree(work, ignore_errors=True)
         progress(
             f"wrote      {final.name}: {pq.ParquetFile(final).metadata.num_rows:,} cells"
@@ -465,6 +442,169 @@ def _sqlite_alias(path: Path, alias: Path) -> Path:
     return alias
 
 
+def _convert_with_cytotable(
+    source: Path, kind: str, name: str, final: Path, work: Path, chunk_size: int, max_threads: int
+) -> None:
+    """Convert one run with CytoTable and move the Parquet file to ``final``.
+
+    ``work`` is a temporary folder for CytoTable's chunks and Parsl's logs; the caller deletes it.
+    """
+    import cytotable
+    from parsl.config import Config
+    from parsl.executors.threads import ThreadPoolExecutor
+
+    # stop any parsl session left from an earlier conversion
+    _reset_parsl()
+    try:
+        # CytoTable reads SQLite only with the .sqlite extension; give a .db file that name
+        if kind == "sqlite" and source.suffix.lower() != ".sqlite":
+            source = _sqlite_alias(source, work / f"{name}.sqlite")
+        with warnings.catch_warnings():
+            # shortcut: hides CytoTable 1.3.1's DuckDB deprecation warning; remove when a CytoTable release
+            # includes cytomining/CytoTable#532 ("Support DuckDB 2.0"), then raise the duckdb pin in pixi.toml.
+            warnings.filterwarnings("ignore", r"fetch_arrow_table\(\) is deprecated", DeprecationWarning)
+            result = cytotable.convert(
+                source_path=str(source),
+                dest_path=str(work / final.name),
+                dest_datatype="parquet",
+                source_datatype=kind,
+                preset=f"cellprofiler_{kind}",
+                joins=(
+                    SQLITE_JOIN.format(plate=_plate_sql(name)) if kind == "sqlite" else _csv_join(source, name)
+                ),
+                chunk_size=chunk_size,
+                # Threads instead of separate processes. Parsl (the task runner CytoTable uses) writes its
+                # logs to the temporary folder, not to ./runinfo.
+                parsl_config=Config(
+                    executors=[
+                        ThreadPoolExecutor(max_threads=max_threads, label="cytotable")
+                    ],
+                    run_dir=str(work / "parsl_run"),
+                ),
+            )
+        # With a join, CytoTable returns the path of the one Parquet file it wrote (a Path, although
+        # its type hint says str; other settings return a list or a dict). The file is in the
+        # temporary folder; move it to its final place.
+        if not isinstance(result, (str, os.PathLike)):
+            raise TypeError(
+                f"CytoTable returned {type(result).__name__}, expected the path of one Parquet file."
+            )
+        os.replace(result, final)
+    finally:
+        # stop parsl before the caller deletes the folder it writes to
+        _reset_parsl()
+
+
+# CytoTable's identifying columns for each preset (CONFIG_IDENTIFYING_COLUMNS in cytotable/presets.py,
+# CytoTable 1.3). Copied, because cytotable cannot be imported on Windows.
+IDENTIFYING_COLUMNS = {
+    "sqlite": ("ImageNumber", "Metadata_Well", "Parent_Cells", "Parent_Nuclei"),
+    "csv": ("ImageNumber", "ObjectNumber", "Metadata_Well", "Metadata_Plate", "Parent_Cells", "Parent_Nuclei"),
+}
+
+
+def _convert_with_duckdb(source: Path, kind: str, name: str, final: Path, work: Path) -> None:
+    """Convert one run with DuckDB alone, without CytoTable and Parsl (used on Windows, issue #20).
+
+    It gives the same table as :func:`_convert_with_cytotable`: each table is read with the reader
+    CytoTable uses (DuckDB's ``sqlite_scan`` or ``read_csv_auto``), its columns get CytoTable's names
+    (:func:`_cytotable_column_name`), and the join of this module runs on the result. Rows are sorted
+    by image and cell, so the file is the same on every run. ``work`` holds DuckDB's database file
+    and the unfinished Parquet file; the caller deletes it.
+    """
+    import duckdb
+
+    if kind == "sqlite":
+        with closing(sqlite3.connect(source)) as db:  # closing(), so Windows can delete the file later
+            tables = {t.lower(): t for (t,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        missing = [f"Per_{t.capitalize()}" for t in CSV_TABLES if f"per_{t}" not in tables]
+        if missing:
+            raise ValueError(f"{source} has no table {', '.join(missing)} (CellProfiler ExportToDatabase).")
+        readers = {f"per_{t}": f"sqlite_scan({_sql_text(source)}, {_sql_text(tables[f'per_{t}'])})" for t in CSV_TABLES}
+        join = SQLITE_JOIN.format(plate=_plate_sql(name))
+    else:
+        files = {p.stem.lower(): p for p in source.glob("*.csv")}
+        readers = {t: f"read_csv_auto({_sql_text(files[t])}, header=TRUE, delim=',')" for t in CSV_TABLES}
+        join = _csv_join(source, name)
+
+    work.mkdir(parents=True)
+    # A database file in `work` keeps a large plate on disk, not in memory. Each table is read once:
+    # DuckDB guesses the columns of a CSV again at every read, about 4 s for a CSV with 1,000 features.
+    with duckdb.connect(str(work / "convert.duckdb")) as con:
+        for view, reader in readers.items():
+            table = view.removeprefix("per_").capitalize()
+            con.execute(f"CREATE TABLE raw_{view} AS SELECT * FROM {reader}")
+            columns = [row[0] for row in con.execute(f"DESCRIBE raw_{view}").fetchall()]
+            renamed = ", ".join(
+                f"{_sql_name(c)} AS {_sql_name(_cytotable_column_name(c, table, kind))}" for c in columns
+            )
+            con.execute(f"CREATE VIEW {view} AS SELECT {renamed} FROM raw_{view}")
+        # the join reads CytoTable's per-table files, read_parquet('cells.parquet'); here it reads the views
+        query = re.sub(r"read_parquet\('(\w+)\.parquet'\)", r"\1", join)
+        columns = [row[0] for row in con.execute(f"DESCRIBE {query}").fetchall()]
+        ordered = ", ".join(_sql_name(c) for c in _cytotable_column_order(columns))
+        con.execute(
+            f"COPY (SELECT {ordered} FROM ({query}) ORDER BY ImageNumber, Cells_Number_Object_Number) "
+            f"TO {_sql_text(work / final.name)} (FORMAT parquet)"
+        )
+    os.replace(work / final.name, final)
+
+
+def _cytotable_column_order(columns: Sequence[str]) -> list[str]:
+    """Sort columns as CytoTable sorts a joined table (``_column_sort`` in cytotable/utils.py, CytoTable 1.3).
+
+    ImageNumber and object numbers come first, then every column with "metadata" in its name, then the
+    Image, Cytoplasm, Cells and Nuclei columns. Each group is in alphabetical order.
+    """
+    first = ["tablenumber", "metadata_tablenumber", "imagenumber", "metadata_imagenumber", "objectnumber", "object_number"]
+    later = ["image", "cytoplasm", "cells", "nuclei"]
+
+    def group(column: str) -> int:
+        name = column.lower()
+        if name in first:
+            return first.index(name)
+        if "metadata" in name:
+            return len(first)
+        return next((len(first) + 1 + i for i, t in enumerate(later) if name.startswith(t)), len(first) + len(later) + 1)
+
+    return sorted(sorted(columns), key=group)
+
+
+def _cytotable_column_name(column: str, table: str, kind: str) -> str:
+    """Return the name CytoTable gives a column of ``table`` ("Image", "Cells", ...).
+
+    The rules are those of ``_prepend_column_name`` in cytotable/convert.py (CytoTable 1.3). For
+    example, ``AreaShape_Area`` in Cells.csv becomes ``Cells_AreaShape_Area``, ``ImageNumber``
+    becomes ``Metadata_ImageNumber`` and ``Parent_Cells`` in Cytoplasm.csv becomes
+    ``Metadata_Cytoplasm_Parent_Cells``.
+    """
+    identifying = column in IDENTIFYING_COLUMNS[kind]
+    if not identifying and not column.startswith(table):
+        return f"{table}_{column}"
+    if identifying and column.startswith(table):
+        return f"Metadata_{column}"
+    if (
+        identifying
+        and not column.startswith("Metadata_")
+        and "Image" not in column
+        and not any(key in column for key in ("ObjectNumber", "TableNumber"))
+    ):
+        return f"Metadata_{table}_{column}"
+    if identifying and not column.startswith("Metadata_"):
+        return f"Metadata_{column}"
+    return column
+
+
+def _sql_text(value: object) -> str:
+    """Return ``value`` as an SQL text literal, for example a file path."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _sql_name(name: str) -> str:
+    """Return ``name`` as a quoted SQL column name."""
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _plate_sql(name: str) -> str:
     """Return the run name as an SQL text literal, the value of the plate column.
 
@@ -513,6 +653,9 @@ def _reset_parsl() -> None:
     open, and the next conversion in the same notebook session stops with an error. This function
     closes that session. It does nothing if no session is open.
     """
+    import parsl
+    from parsl.errors import NoDataFlowKernelError
+
     try:
         session = parsl.dfk()
     except NoDataFlowKernelError:

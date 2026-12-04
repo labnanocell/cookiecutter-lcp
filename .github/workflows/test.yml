@@ -1,0 +1,31 @@
+# Generates a project from the template and runs its tests on Linux, macOS and Windows.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false # a failure on one system should not hide the result on the others
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Generate a project with the default answers
+        run: pipx run cookiecutter . --no-input --output-dir "${{ runner.temp }}"
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          manifest-path: ${{ runner.temp }}/lcp-nanotoxicology/pixi.toml
+
+      - name: Run the pipeline tests
+        working-directory: ${{ runner.temp }}/lcp-nanotoxicology
+        run: pixi run test-pipeline
