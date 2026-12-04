@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -634,6 +635,18 @@ class DuckdbMatchesCytotableTests(unittest.TestCase):
                 self.assertEqual(duck.schema, cyto.schema.remove_metadata())
                 order = [("ImageNumber", "ascending"), ("Cells_Number_Object_Number", "ascending")]
                 self.assertTrue(duck.sort_by(order).equals(cyto.sort_by(order)))
+
+
+@unittest.skipIf(sys.platform == "win32", "CytoTable cannot run on Windows")
+class CytotableWarningTests(unittest.TestCase):
+    """CytoTable 1.3.1's DuckDB deprecation warning is not shown (until cytomining/CytoTable#532 is released)."""
+
+    def test_the_fetch_arrow_table_warning_is_hidden(self):
+        with tempfile.TemporaryDirectory() as tmp, warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with mock.patch.object(cytotable_convert, "USE_DUCKDB", False):
+                convert_to_parquet(sqlite_folder(Path(tmp), "PlateA"), Path(tmp) / "out", progress=quiet)
+        self.assertEqual([str(w.message) for w in caught if "fetch_arrow_table" in str(w.message)], [])
 
 
 class OverwritePolicyTests(unittest.TestCase):

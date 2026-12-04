@@ -44,6 +44,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import warnings
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
@@ -458,25 +459,29 @@ def _convert_with_cytotable(
         # CytoTable reads SQLite only with the .sqlite extension; give a .db file that name
         if kind == "sqlite" and source.suffix.lower() != ".sqlite":
             source = _sqlite_alias(source, work / f"{name}.sqlite")
-        result = cytotable.convert(
-            source_path=str(source),
-            dest_path=str(work / final.name),
-            dest_datatype="parquet",
-            source_datatype=kind,
-            preset=f"cellprofiler_{kind}",
-            joins=(
-                SQLITE_JOIN.format(plate=_plate_sql(name)) if kind == "sqlite" else _csv_join(source, name)
-            ),
-            chunk_size=chunk_size,
-            # Threads instead of separate processes. Parsl (the task runner CytoTable uses) writes its
-            # logs to the temporary folder, not to ./runinfo.
-            parsl_config=Config(
-                executors=[
-                    ThreadPoolExecutor(max_threads=max_threads, label="cytotable")
-                ],
-                run_dir=str(work / "parsl_run"),
-            ),
-        )
+        with warnings.catch_warnings():
+            # shortcut: hides CytoTable 1.3.1's DuckDB deprecation warning; remove when a CytoTable release
+            # includes cytomining/CytoTable#532 ("Support DuckDB 2.0"), then raise the duckdb pin in pixi.toml.
+            warnings.filterwarnings("ignore", r"fetch_arrow_table\(\) is deprecated", DeprecationWarning)
+            result = cytotable.convert(
+                source_path=str(source),
+                dest_path=str(work / final.name),
+                dest_datatype="parquet",
+                source_datatype=kind,
+                preset=f"cellprofiler_{kind}",
+                joins=(
+                    SQLITE_JOIN.format(plate=_plate_sql(name)) if kind == "sqlite" else _csv_join(source, name)
+                ),
+                chunk_size=chunk_size,
+                # Threads instead of separate processes. Parsl (the task runner CytoTable uses) writes its
+                # logs to the temporary folder, not to ./runinfo.
+                parsl_config=Config(
+                    executors=[
+                        ThreadPoolExecutor(max_threads=max_threads, label="cytotable")
+                    ],
+                    run_dir=str(work / "parsl_run"),
+                ),
+            )
         # With a join, CytoTable returns the path of the one Parquet file it wrote (a Path, although
         # its type hint says str; other settings return a list or a dict). The file is in the
         # temporary folder; move it to its final place.
