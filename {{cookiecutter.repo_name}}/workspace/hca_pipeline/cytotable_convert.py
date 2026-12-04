@@ -509,8 +509,8 @@ def _convert_with_duckdb(source: Path, kind: str, name: str, final: Path, work: 
     It gives the same table as :func:`_convert_with_cytotable`: each table is read with the reader
     CytoTable uses (DuckDB's ``sqlite_scan`` or ``read_csv_auto``), its columns get CytoTable's names
     (:func:`_cytotable_column_name`), and the join of this module runs on the result. Rows are sorted
-    by image and cell, so the file is the same on every run. ``work`` holds DuckDB's spill files and
-    the unfinished Parquet file; the caller deletes it.
+    by image and cell, so the file is the same on every run. ``work`` holds DuckDB's database file
+    and the unfinished Parquet file; the caller deletes it.
     """
     import duckdb
 
@@ -528,15 +528,17 @@ def _convert_with_duckdb(source: Path, kind: str, name: str, final: Path, work: 
         join = _csv_join(source, name)
 
     work.mkdir(parents=True)
-    with duckdb.connect() as con:
-        con.execute(f"SET temp_directory = {_sql_text(work)}")
+    # A database file in `work` keeps a large plate on disk, not in memory. Each table is read once:
+    # DuckDB guesses the columns of a CSV again at every read, about 4 s for a CSV with 1,000 features.
+    with duckdb.connect(str(work / "convert.duckdb")) as con:
         for view, reader in readers.items():
             table = view.removeprefix("per_").capitalize()
-            columns = [row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()]
+            con.execute(f"CREATE TABLE raw_{view} AS SELECT * FROM {reader}")
+            columns = [row[0] for row in con.execute(f"DESCRIBE raw_{view}").fetchall()]
             renamed = ", ".join(
                 f"{_sql_name(c)} AS {_sql_name(_cytotable_column_name(c, table, kind))}" for c in columns
             )
-            con.execute(f"CREATE VIEW {view} AS SELECT {renamed} FROM {reader}")
+            con.execute(f"CREATE VIEW {view} AS SELECT {renamed} FROM raw_{view}")
         # the join reads CytoTable's per-table files, read_parquet('cells.parquet'); here it reads the views
         query = re.sub(r"read_parquet\('(\w+)\.parquet'\)", r"\1", join)
         columns = [row[0] for row in con.execute(f"DESCRIBE {query}").fetchall()]

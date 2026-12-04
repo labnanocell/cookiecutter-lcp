@@ -458,6 +458,44 @@ def expected_cells(plate: int, n_images: int = 4, cells_per_image: int = 5) -> p
     )
 
 
+def make_lcp_run() -> dict[str, pd.DataFrame]:
+    """Make one run shaped like the export of the published LCP pipeline.
+
+    The pipeline is ``analysis.cppipe`` in github.com/broadinstitute/scripts_notebooks_fossa
+    (Garcia-Fossa et al. 2025). On top of :func:`make_labelled_run` (plate 1), the run has:
+
+    - the Cellpose nuclei ``NucleiCP``, parent of Cells and Nuclei, and the FlagImage QC flag;
+    - the child objects Vesicles and Nucleoli: their own tables, which the join must leave out, and
+      the per-parent counts and means that reach the cell profile;
+    - texture, radial-distribution and correlation columns on the AO channels ``CorrGFP`` (AO-Green)
+      and ``CorrPI`` (AO-Red), whose names carry numeric suffixes.
+    """
+    tables = {name: frame.copy() for name, frame in make_labelled_run(1).items()}
+    image, cells = tables["Per_Image"], tables["Per_Cells"]
+    nuclei, cytoplasm = tables["Per_Nuclei"], tables["Per_Cytoplasm"]
+    image["Image_Count_NucleiCP"] = image["Image_Count_Cells"]
+    image["Image_Metadata_QCFlag"] = 0
+    cells["Cells_Parent_NucleiCP"] = cells["Cells_Parent_Nuclei"]
+    cells["Cells_Children_Vesicles_Count"] = 3
+    cells["Cells_Mean_Vesicles_AreaShape_Area"] = cells["Cells_Intensity_MeanIntensity_DNA"] / 1_000
+    cells["Cells_RadialDistribution_FracAtD_CorrPI_3of4"] = 0.25
+    cells["Cells_Texture_Entropy_CorrPI_20_03_256"] = cells["Cells_Intensity_MeanIntensity_DNA"] / 7
+    nuclei["Nuclei_Parent_NucleiCP"] = nuclei["Nuclei_Number_Object_Number"]
+    nuclei["Nuclei_Children_Nucleoli_Count"] = 2
+    nuclei["Nuclei_Correlation_Correlation_CorrGFP_CorrPI"] = 0.5
+    cytoplasm["Cytoplasm_Texture_Entropy_CorrPI_20_03_256"] = cytoplasm["Cytoplasm_AreaShape_Area"] / 7
+    # one vesicle per cell and one nucleolus per nucleus is enough to show that their tables stay out
+    tables["Per_Vesicles"] = pd.DataFrame({
+        "ImageNumber": cells["ImageNumber"], "Vesicles_Number_Object_Number": cells["Cells_Number_Object_Number"],
+        "Vesicles_Parent_Cells": cells["Cells_Number_Object_Number"], "Vesicles_AreaShape_Area": 9.0,
+    })
+    tables["Per_Nucleoli"] = pd.DataFrame({
+        "ImageNumber": nuclei["ImageNumber"], "Nucleoli_Number_Object_Number": nuclei["Nuclei_Number_Object_Number"],
+        "Nucleoli_Parent_Nuclei": nuclei["Nuclei_Number_Object_Number"], "Nucleoli_AreaShape_Area": 4.0,
+    })
+    return tables
+
+
 def write_run(kind: str, folder: Path, name: str, tables: dict[str, pd.DataFrame]) -> None:
     """Write one run as CellProfiler would, as SQLite or as CSV files.
 
@@ -623,6 +661,8 @@ class DuckdbMatchesCytotableTests(unittest.TestCase):
             "csv": lambda raw: write_run("csv", raw, "Plate1", make_labelled_run(1)),
             "csv without image quality": lambda raw: write_spreadsheets(raw / "exp", make_tables(), quality=False),
             "db file": lambda raw: write_sqlite(raw / "250123_Plate_1.db", make_tables()),
+            "LCP pipeline, sqlite": lambda raw: write_run("sqlite", raw, "Plate1", make_lcp_run()),
+            "LCP pipeline, csv": lambda raw: write_run("csv", raw, "Plate1", make_lcp_run()),
         }
         for label, write in runs.items():
             with self.subTest(run=label), tempfile.TemporaryDirectory() as tmp:
@@ -635,6 +675,11 @@ class DuckdbMatchesCytotableTests(unittest.TestCase):
                 self.assertEqual(duck.schema, cyto.schema.remove_metadata())
                 order = [("ImageNumber", "ascending"), ("Cells_Number_Object_Number", "ascending")]
                 self.assertTrue(duck.sort_by(order).equals(cyto.sort_by(order)))
+                # vesicle and nucleolus rows stay out; their per-cell counts and means stay in
+                self.assertEqual([c for c in duck.column_names if c.startswith(("Vesicles_", "Nucleoli_"))], [])
+                if label.startswith("LCP"):
+                    self.assertIn("Cells_Children_Vesicles_Count", duck.column_names)
+                    self.assertIn("Cytoplasm_Texture_Entropy_CorrPI_20_03_256", duck.column_names)
 
 
 @unittest.skipIf(sys.platform == "win32", "CytoTable cannot run on Windows")
