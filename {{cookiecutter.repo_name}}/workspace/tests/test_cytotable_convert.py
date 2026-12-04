@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -582,6 +584,21 @@ class NoLitterTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
         self.assertEqual(left_behind, [])
+
+
+class ImportWithoutParslTests(unittest.TestCase):
+    """The module imports when Parsl and CytoTable cannot be imported, as on Windows (issue #20)."""
+
+    def test_the_reading_helpers_import_without_parsl_and_cytotable(self):
+        # On Windows `import parsl` fails: it imports multiprocessing.context.ForkProcess, which Windows lacks.
+        # NB01 and NB04 import parquet_dir and read_qc_columns from this module and need neither package.
+        code = (
+            "import sys; sys.modules['parsl'] = None; sys.modules['cytotable'] = None\n"
+            "from hca_pipeline.cytotable_convert import find_runs, merge_parquet, parquet_dir, read_qc_columns"
+        )
+        workspace = Path(__file__).resolve().parents[1]
+        result = subprocess.run([sys.executable, "-c", code], check=False, cwd=workspace, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class OverwritePolicyTests(unittest.TestCase):

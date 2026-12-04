@@ -44,16 +44,14 @@ import shutil
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-import cytotable
 import pandas as pd
-import parsl
 import pyarrow as pa
 import pyarrow.parquet as pq
-from parsl.config import Config
-from parsl.errors import NoDataFlowKernelError
-from parsl.executors.threads import ThreadPoolExecutor
 
 from .io import SQLITE_SUFFIXES
+
+# CytoTable and Parsl are imported inside the functions that convert: `import parsl` fails on Windows
+# (issue #20), and the reading helpers below, used by NB01 and NB04, need neither package.
 
 # CytoTable finds a CSV table by its file name without the extension, in any case.
 CSV_TABLES = ("image", "cells", "cytoplasm", "nuclei")
@@ -189,6 +187,10 @@ def convert_to_parquet(
     >>> convert_to_parquet(Path("workspace/backend/EXP"), Path("workspace/analysis/EXP/outputs/parquet"))
     [PosixPath('workspace/analysis/EXP/outputs/parquet/PlateA.parquet')]
     """
+
+    import cytotable
+    from parsl.config import Config
+    from parsl.executors.threads import ThreadPoolExecutor
 
     # setting paths
     dest_dir = Path(dest_dir)
@@ -513,6 +515,9 @@ def _reset_parsl() -> None:
     open, and the next conversion in the same notebook session stops with an error. This function
     closes that session. It does nothing if no session is open.
     """
+    import parsl
+    from parsl.errors import NoDataFlowKernelError
+
     try:
         session = parsl.dfk()
     except NoDataFlowKernelError:
