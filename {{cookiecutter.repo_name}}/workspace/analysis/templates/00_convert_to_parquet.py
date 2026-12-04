@@ -292,9 +292,11 @@ def _(
     print,
     timezone,
 ):
-    import cytotable
     import duckdb
+    from hca_pipeline.cytotable_convert import load_cytotable
     from hca_pipeline.provenance import canonicalize_provenance, provenance_json
+
+    cytotable = load_cytotable()  # a plain import fails on Windows (parsl needs fork)
 
     _raw = sorted(p for p in DB_ROOT.rglob("*") if p.suffix.lower() in SQLITE_SUFFIXES | {".csv"})
     _record = canonicalize_provenance(

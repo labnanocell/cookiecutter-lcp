@@ -35,23 +35,26 @@ more image columns: plate, well and site, ``Image_ImageQuality_*`` (blur and sat
 ``Image_PathName_*``. The joins in this module therefore keep every image column. They keep a cell
 under the same rule as the presets: its cytoplasm object must have a parent cell, a parent nucleus
 and an image.
+
+CytoTable and parsl are imported only when a run is converted (:func:`load_cytotable`), so the
+other functions here, which the data-QC and samples-retrieval notebooks use, need neither. Parsl
+does not import on Windows on its own; see :func:`load_cytotable`.
 """
 
 from __future__ import annotations
 
+import multiprocessing
+import multiprocessing.context
 import os
 import shutil
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import ModuleType
 
-import cytotable
 import pandas as pd
-import parsl
 import pyarrow as pa
 import pyarrow.parquet as pq
-from parsl.config import Config
-from parsl.errors import NoDataFlowKernelError
-from parsl.executors.threads import ThreadPoolExecutor
 
 from .io import SQLITE_SUFFIXES
 
@@ -131,6 +134,40 @@ def parquet_dir(analysis_dir: Path) -> Path:
     return Path(analysis_dir) / "outputs" / "parquet"
 
 
+def load_cytotable() -> ModuleType:
+    """Import CytoTable and return it, also on Windows.
+
+    CytoTable runs its tasks with parsl. Parsl creates a "fork" multiprocessing context and imports
+    ``ForkProcess`` when it is imported, and Windows has no fork, so ``import cytotable`` fails there
+    with ``ImportError: cannot import name 'ForkProcess'``. This module runs parsl with threads only
+    (see :func:`convert_to_parquet`), which never fork. On Windows this function therefore lets parsl
+    see the "spawn" context in place of "fork" while it is imported, then puts multiprocessing back
+    as it was.
+
+    Returns
+    -------
+    module
+        The ``cytotable`` module.
+    """
+    if "cytotable" in sys.modules or sys.platform != "win32":
+        import cytotable
+
+        return cytotable
+
+    get_context = multiprocessing.get_context
+    had_fork_process = hasattr(multiprocessing.context, "ForkProcess")
+    if not had_fork_process:
+        multiprocessing.context.ForkProcess = multiprocessing.context.SpawnProcess
+    multiprocessing.get_context = lambda method=None: get_context("spawn" if method == "fork" else method)
+    try:
+        import cytotable
+    finally:
+        multiprocessing.get_context = get_context
+        if not had_fork_process:
+            del multiprocessing.context.ForkProcess
+    return cytotable
+
+
 def convert_to_parquet(
     source_dir: Path,
     dest_dir: Path,
@@ -196,7 +233,12 @@ def convert_to_parquet(
 
     # iterating over the runs in the source folder
     outputs = []
-    for name, source, kind in find_runs(source_dir):
+    runs = find_runs(source_dir)
+    if runs:
+        cytotable = load_cytotable()  # before any parsl import (Windows, see load_cytotable)
+        from parsl.config import Config
+        from parsl.executors.threads import ThreadPoolExecutor
+    for name, source, kind in runs:
         final = dest_dir / f"{name}.parquet"
         outputs.append(final)
         if final.exists() and not overwrite:
@@ -513,6 +555,10 @@ def _reset_parsl() -> None:
     open, and the next conversion in the same notebook session stops with an error. This function
     closes that session. It does nothing if no session is open.
     """
+    load_cytotable()  # imports parsl, also on Windows
+    import parsl
+    from parsl.errors import NoDataFlowKernelError
+
     try:
         session = parsl.dfk()
     except NoDataFlowKernelError:
