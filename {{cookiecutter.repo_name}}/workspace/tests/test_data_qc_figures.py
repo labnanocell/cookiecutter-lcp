@@ -212,7 +212,7 @@ class CropAndDnaFigureTests(unittest.TestCase):
 
 
 class ExportTests(unittest.TestCase):
-    def test_same_input_gives_identical_files_and_overwrite_false_never_replaces(self):
+    def test_same_input_gives_identical_files_and_overwrite_false_keeps_the_old_one(self):
         sites = site_fixture()
         pf.use_style("generic", explain=True)
         with tempfile.TemporaryDirectory() as tmp:
@@ -227,9 +227,10 @@ class ExportTests(unittest.TestCase):
             pf.export(fig_image_qc_distributions, "dist", sites, ["AOGFP", "AOPI"], -5.0, 1.0, **again)
             self.assertEqual(first, (out / "dist.png").read_bytes())  # same figure: quiet
             plt.close("all")
-            with self.assertRaisesRegex(FileExistsError, "dist.png"):
-                pf.export(fig_image_qc_distributions, "dist", sites, ["AOGFP", "AOPI"], -3.0, 1.0, **again)
-            self.assertEqual(first, (out / "dist.png").read_bytes())
+            pf.export(fig_image_qc_distributions, "dist", sites, ["AOGFP", "AOPI"], -3.0, 1.0, **again)
+            self.assertNotEqual(first, (out / "dist.png").read_bytes())
+            (kept,) = (out / "previous").glob("dist_2*.png")
+            self.assertEqual(first, kept.read_bytes())
             plt.close("all")
 
 

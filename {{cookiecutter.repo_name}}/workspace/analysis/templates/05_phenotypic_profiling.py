@@ -236,8 +236,10 @@ def _(mo):
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
-    results. Saved models and most figures follow the same rule. Provenance files are
-    kept without any comparison, and some figures are always written again.
+    results. Saved models follow the same rule. A figure that changes does not stop the
+    notebook: the new figure is saved and the earlier one is moved to a `previous/`
+    folder. Provenance files are kept without any comparison, and some figures are
+    always written again.
     """)
     return
 
@@ -532,6 +534,8 @@ def _(mo):
 
 @app.cell
 def _(EXPERIMENT_ID, REPO_ROOT):
+    from hca_pipeline.checkpoints import active_profile_path
+
     WORKSPACE_DIR = REPO_ROOT / "workspace"
     ANALYSIS_DIR = WORKSPACE_DIR / "analysis" / EXPERIMENT_ID
     PROFILES_DIR = WORKSPACE_DIR / "profiles" / EXPERIMENT_ID
@@ -558,7 +562,7 @@ def _(EXPERIMENT_ID, REPO_ROOT):
     ):
         _directory.mkdir(parents=True, exist_ok=True)
 
-    INPUT_PARQUET = PROFILES_OUT_DIR / "per_well_features_selected.parquet"
+    INPUT_PARQUET = active_profile_path(PROFILES_OUT_DIR / "per_well_features_selected.parquet")
     CV_SUMMARY_CSV = RESULTS_DIR / "cv_summary.csv"
 
     assert INPUT_PARQUET.exists(), f"Input not found: {INPUT_PARQUET}"

@@ -3,8 +3,9 @@
 ``find_repo_root`` lets every notebook work regardless of the current working
 directory (VS Code / Jupyter / marimo all differ on this). The protected
 write helpers share one rule: ``overwrite=True`` always writes;
-``overwrite=False`` keeps a file with the same content and raises
-``FileExistsError`` when the new content differs.
+``overwrite=False`` keeps a file with the same content. When the new content
+differs, tables and models raise ``FileExistsError``; figures are written and
+the old file is moved to a ``previous/`` folder next to it.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import filecmp
 import sqlite3
 import tempfile
 from contextlib import closing
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -268,11 +270,13 @@ def _write_protected(
     same: Callable[[Path, Path], bool],
     *,
     overwrite: bool,
+    keep_previous: bool = False,
 ) -> str:
-    """Apply the overwrite rule of the module docstring to one table file.
+    """Apply the overwrite rule of the module docstring to one file.
 
-    With ``overwrite=False`` the new table is written to a temporary folder next to
+    With ``overwrite=False`` the new file is written to a temporary folder next to
     ``path`` and compared with the existing file by ``same(existing, new)``.
+    ``keep_previous`` replaces a different file after moving it to ``previous/``.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -289,6 +293,13 @@ def _write_protected(
         write(new)
         if same(path, new):
             return "unchanged"
+        if keep_previous:
+            old = path.parent / "previous" / f"{path.stem}_{datetime.now():%Y%m%d-%H%M%S-%f}{path.suffix}"
+            old.parent.mkdir(exist_ok=True)
+            path.replace(old)
+            new.replace(path)
+            print(f"⚠ {path.name} changed. The earlier file is now {old}")
+            return "replaced"
     raise FileExistsError(
         f"Not replaced, because the new result differs from the existing file: {path}. "
         "To replace it, turn on 'Overwrite existing outputs' and run again. "
@@ -407,10 +418,11 @@ def _same_figure(old: Path, new: Path) -> bool:
 
 
 def save_figure_protected(figure, path: Path, *, overwrite: bool, **savefig_kwargs) -> str:
-    """Save a Matplotlib figure with the rule of :func:`write_parquet_protected`.
+    """Save a Matplotlib figure and never lose the earlier one.
 
-    Returns ``"created"``, ``"replaced"`` or ``"unchanged"``; raises ``FileExistsError``
-    when the figure differs and ``overwrite=False``. Other keywords go to ``savefig``.
+    Returns ``"created"``, ``"replaced"`` or ``"unchanged"``. With ``overwrite=False``
+    a figure that differs is saved, and the earlier file is moved to ``previous/``.
+    Other keywords go to ``savefig``.
     """
     import matplotlib
 
@@ -423,7 +435,7 @@ def save_figure_protected(figure, path: Path, *, overwrite: bool, **savefig_kwar
         with matplotlib.rc_context({"svg.hashsalt": "hca_pipeline"}):
             figure.savefig(target, **savefig_kwargs)
 
-    return _write_protected(path, write, _same_figure, overwrite=overwrite)
+    return _write_protected(path, write, _same_figure, overwrite=overwrite, keep_previous=True)
 
 
 def write_model_protected(model, path: Path, *, overwrite: bool) -> str:

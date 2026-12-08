@@ -192,7 +192,9 @@ def _(mo):
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
-    results. Figures follow the same rule. The provenance file is kept without any comparison.
+    results. A figure that changes does not stop the notebook: the new figure is saved
+    and the earlier one is moved to a `previous/` folder. The provenance file is kept
+    without any comparison.
     """)
     return
 
@@ -290,7 +292,7 @@ def _(REPO_ROOT, experiment_id_input, loaded_config, overwrite_input, print, ran
 
 @app.cell
 def _(CONFIG, EXPERIMENT_ID, REPO_ROOT, print):
-    from hca_pipeline.checkpoints import single_cell_ready_path
+    from hca_pipeline.checkpoints import active_profile_path, single_cell_ready_path
 
     WORKSPACE_DIR = REPO_ROOT / "workspace"
     ANALYSIS_DIR = WORKSPACE_DIR / "analysis" / EXPERIMENT_ID
@@ -304,11 +306,11 @@ def _(CONFIG, EXPERIMENT_ID, REPO_ROOT, print):
         _d.mkdir(parents=True, exist_ok=True)
 
     # Stops here, with the reason, if NB02 has not been rerun since its input changed.
-    INPUT_PARQUET = single_cell_ready_path(CONFIG, WORKSPACE_DIR)
+    INPUT_PARQUET = active_profile_path(single_cell_ready_path(CONFIG, WORKSPACE_DIR))
     LDA_LOADINGS_CSV = RESULTS_DIR / "lda_loadings.csv"
     SHAP_SUMMARY_CSV = RESULTS_DIR / "shap_summary.csv"
     CLF_REPORT_CSV = RESULTS_DIR / "lgbm_classification_report.csv"
-    PER_WELL_PARQUET = PROFILES_OUT_DIR / "per_well_features_selected.parquet"
+    PER_WELL_PARQUET = active_profile_path(PROFILES_OUT_DIR / "per_well_features_selected.parquet")
 
     print(f"  Input:  {INPUT_PARQUET}")
     return (
@@ -1024,6 +1026,8 @@ def _(
         print(f"✓ Classification report {_report_status}: {CLF_REPORT_CSV}")
         print(f"  Train wells: {len(lgbm_result['train_wells'])}  Test wells: {len(lgbm_result['test_wells'])}")
         print(f"  Well overlap between train/test: {len(lgbm_result['train_wells'] & lgbm_result['test_wells'])}")
+        if lgbm_result["untested_labels"]:
+            print(f"  ⚠️  Not tested (no test well; ignore their report rows): {lgbm_result['untested_labels']}")
 
         if "mean_abs_shap" in lgbm_result:
             _shap_summary = lgbm_result["mean_abs_shap"].rename("mean_abs_shap").rename_axis("feature").reset_index()

@@ -134,7 +134,34 @@ class ProtectedWriterTests(unittest.TestCase):
 
 
 class FigureAndModelTests(unittest.TestCase):
-    """Figures and models follow the same rule as tables."""
+    """Models follow the rule of tables; a changed figure is saved and the old file is kept."""
+
+    def test_changed_figure_is_saved_and_the_old_one_is_kept(self):
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        figures = []
+        for values in ([1, 2, 3], [1, 2, 4]):
+            figure, axis = plt.subplots(figsize=(2, 2))
+            axis.plot(values)
+            figures.append(figure)
+        self.addCleanup(plt.close, "all")
+        first, changed = figures
+        for name in ("plot.png", "plot.pdf", "plot.svg"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / name
+                previous = Path(folder) / "previous"
+                self.assertEqual(save_figure_protected(first, path, overwrite=False), "created")
+                original = path.read_bytes()
+                self.assertEqual(save_figure_protected(first, path, overwrite=False), "unchanged")
+                self.assertFalse(previous.exists())
+                self.assertEqual(save_figure_protected(changed, path, overwrite=False), "replaced")
+                self.assertNotEqual(path.read_bytes(), original)
+                (kept,) = previous.iterdir()
+                self.assertEqual(kept.read_bytes(), original)
+                self.assertEqual(kept.suffix, path.suffix)
 
     def check(self, save, first, changed, name):
         with tempfile.TemporaryDirectory() as folder:
@@ -147,22 +174,6 @@ class FigureAndModelTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(save(changed, path, overwrite=True), "replaced")
             self.assertNotEqual(path.read_bytes(), original)
-
-    def test_figures(self):
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
-        figures = []
-        for values in ([1, 2, 3], [1, 2, 4]):
-            figure, axis = plt.subplots(figsize=(2, 2))
-            axis.plot(values)
-            figures.append(figure)
-        self.addCleanup(plt.close, "all")
-        for name in ("plot.png", "plot.pdf", "plot.svg"):
-            with self.subTest(name=name):
-                self.check(save_figure_protected, *figures, name)
 
     def test_models(self):
         self.check(write_model_protected, {"weights": np.arange(3.0)}, {"weights": np.arange(1, 4.0)}, "model.pkl")

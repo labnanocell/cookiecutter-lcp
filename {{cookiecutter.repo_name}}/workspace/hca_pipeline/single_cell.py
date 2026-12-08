@@ -258,7 +258,8 @@ def train_lgbm_classifier_with_shap(
 
     Returns a dict with keys ``classification_report`` (DataFrame),
     ``mean_abs_shap`` (Series, sorted descending), ``classifier``,
-    ``label_encoder``, ``train_idx``, ``test_idx`` -- or, if `lightgbm`
+    ``label_encoder``, ``train_idx``, ``test_idx``, ``untested_labels`` (no test
+    well, so their report rows are empty) -- or, if `lightgbm`
     and/or `shap` aren't installed, a ``{"message": ...}`` sentinel dict
     (the established optional-dependency convention used throughout this
     pipeline) instead of raising.
@@ -289,6 +290,12 @@ def train_lgbm_classifier_with_shap(
         train_idx, test_idx = next(gss.split(X, y, groups_arr))
     except ValueError as error:
         return {"message": f"Classifier skipped: grouped train/test split is not valid ({error})."}
+
+    # A label whose wells all landed in the test split cannot be predicted: train on it instead.
+    unseen = ~np.isin(y[test_idx], y[train_idx])
+    train_idx, test_idx = np.concatenate([train_idx, test_idx[unseen]]), test_idx[~unseen]
+    if not len(test_idx):
+        return {"message": "Classifier skipped: no treatment has wells in both the train and test split."}
 
     X_train, X_test = X[train_idx], X[test_idx]
     y_train, y_test = y[train_idx], y[test_idx]
@@ -328,6 +335,7 @@ def train_lgbm_classifier_with_shap(
         "test_idx": test_idx,
         "train_wells": set(groups_arr[train_idx]),
         "test_wells": set(groups_arr[test_idx]),
+        "untested_labels": sorted(set(labels_arr) - set(labels_arr[test_idx])),
     }
 
     try:

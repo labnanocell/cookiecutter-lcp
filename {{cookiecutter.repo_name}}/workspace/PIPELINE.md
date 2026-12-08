@@ -20,7 +20,7 @@ NB00 → NB01 → NB02 → NB03 → NB04 → NB05 → NB06
                   Go/No-Go gate
 
 Optional cell-count review:
-NB04 → extras/cell_count_confounder_qc.py   (diagnosis; saves a copy for comparison)
+NB04 → extras/cell_count_confounder_qc.py → NB03 → NB05 → NB06 → NB07
 ```
 
 NB03 has protocol-defined, objective pass/fail criteria and is safe to run
@@ -55,8 +55,11 @@ the general NB00–NB06 sequence:
 - `extras/cell_count_confounder_qc.py` is opened only when NB04 flags a
   plausible cell-count association. It diagnoses global and within-control
   associations and requires an explicit reviewed decision before saving a
-  corrected copy under `profiles/{EXPERIMENT_ID}/cell_count_qc/`. The other
-  notebooks do not read that copy; they use the NB02 profile.
+  corrected copy under `profiles/{EXPERIMENT_ID}/cell_count_qc/` and activating
+  it in `profiles/{EXPERIMENT_ID}/active_profile_checkpoint.json`. NB03, NB05,
+  NB06, NB07 and the recovery notebook then read the copy. Run NB03 again after
+  a decision. **Keep** goes back to the NB02 profile, and a later NB02 run makes
+  the copy out of date, so the notebooks stop until a new decision is applied.
 - `extras/recovery_axis_analysis.py`
 computes a geometric "recovery axis" between two named reference states
 (e.g. a dormancy baseline and a proliferative/recovered state). It is **not**
@@ -244,7 +247,7 @@ drawing code is in `hca_pipeline/data_qc_figures.py`; the style and export helpe
 (no title; the caption carries the finding) and `<name>_explained.png` with a plain-language headline and
 how-to-read line, as shown in the notebook. Compared images share one brightness scale, pixels at the
 detector ceiling are magenta, and scale bars appear when the pixel size is set under Advanced settings.
-Figure files follow the same rule as tables (see [Overwriting outputs](#overwriting-outputs)).
+A figure that changes never destroys the earlier file (see [Overwriting outputs](#overwriting-outputs)).
 
 **QC labels on every cell.** NB01 adds two columns to `single_cell_profiles_qc.parquet`
 (and the CSV copy). Both are `pass`, `fail` or `not assessed` (that QC was not run):
@@ -301,11 +304,11 @@ cell), not a `.ipynb`. This matters for how you work with them:
 
 **Overwrite existing outputs** is a checkbox in the notebooks (saved as
 `overwrite_existing_outputs` in `experiment_config.json`, off by default). For the
-result tables written by the `io.py` writers:
+result tables and saved models written by the `io.py` writers:
 
-| Setting | What a rerun does to an existing table, figure or saved model |
+| Setting | What a rerun does to an existing table or saved model |
 |---|---|
-| on | always writes the new table |
+| on | always writes the new file |
 | off, same content | keeps the file and reports `unchanged` |
 | off, different content | keeps the file and stops with an error that names it |
 
@@ -314,6 +317,11 @@ same row order; for PNG figures the same pixels; for other files the same bytes.
 float differences (`np.allclose` defaults) as the same. After you change a setting or the
 input data, turn the checkbox on, or move the old results first. With the checkbox off,
 the check writes a temporary copy next to the file, so it needs free disk space.
+
+Figures do not stop a notebook, so you can change a plot setting and run again. With the
+checkbox off, a figure that differs is saved and the earlier file is moved to a `previous/`
+folder next to it, with the time in its name. Delete that folder when you do not need it.
+If a table next to a new figure then stops the notebook, the table is still the old one.
 
 The rule does not cover every file. Provenance files are kept without any comparison, so
 they can be older than the results. Some figures are always written again. NB00 keeps an existing converted Parquet file. NB02 has its own rule for

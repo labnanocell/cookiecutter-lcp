@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -17,6 +18,8 @@ from .config import ExperimentConfig
 from .feature_select import DEFAULT_FEATURE_SELECT_OPERATIONS
 from .metadata import parse_well_exclusions, read_barcode_platemap
 from .provenance import file_record
+
+ACTIVE_PROFILE_FILE = "active_profile_checkpoint.json"
 
 # shortcut: code and library versions are not recorded, so raise this number by hand when a
 # change in the code makes NB02 compute a checkpoint differently.
@@ -159,6 +162,84 @@ def single_cell_ready_path(config: ExperimentConfig, workspace_dir: Path) -> Pat
     if reason:
         raise ValueError(f"{path.name} is out of date: {reason}.\nRun NB02 again.")
     return path
+
+
+def set_active_profile(
+    profile_dir: Path, copies: Mapping[str, Path] | None, strategy: str,
+) -> Path:
+    """Choose the files that NB03 to NB07 analyse.
+
+    Parameters
+    ----------
+    profile_dir : Path
+        ``workspace/profiles/<experiment>``.
+    copies : mapping or None
+        NB02 file name to the corrected copy that replaces it. ``None`` goes back to the
+        NB02 files.
+    strategy : str
+        Recorded in the file, and shown by the notebooks that read the copy.
+
+    Returns
+    -------
+    Path
+        The record file. It does not exist when *copies* is ``None``.
+    """
+    profile_dir = Path(profile_dir)
+    manifest = profile_dir / ACTIVE_PROFILE_FILE
+    if copies is None:
+        manifest.unlink(missing_ok=True)
+        return manifest
+    files = {
+        name: {
+            "copy": Path(copy).relative_to(profile_dir).as_posix(),
+            "copy_sha256": file_record(copy, role="input")["sha256"],
+            "nb02_sha256": file_record(profile_dir / "outputs" / name, role="input")["sha256"],
+        }
+        for name, copy in copies.items()
+    }
+    record = {
+        "strategy": strategy,
+        "activated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "files": files,
+    }
+    manifest.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def active_profile_path(nb02_path: Path) -> Path:
+    """Return the file to analyse instead of an NB02 output.
+
+    This is *nb02_path* itself, unless ``extras/cell_count_confounder_qc.py`` activated a
+    corrected copy.
+
+    Raises
+    ------
+    ValueError
+        A copy is active, but NB02 ran again after it was made, or the copy changed.
+    """
+    nb02_path = Path(nb02_path)
+    profile_dir = nb02_path.parent.parent
+    manifest = profile_dir / ACTIVE_PROFILE_FILE
+    if not manifest.is_file():
+        return nb02_path
+
+    redo = (
+        "Open extras/cell_count_confounder_qc.py and apply a decision again "
+        "('Keep' goes back to the NB02 profile)."
+    )
+    try:
+        record = json.loads(manifest.read_text(encoding="utf-8"))
+        entry = record["files"][nb02_path.name]
+        copy = profile_dir / entry["copy"]
+        strategy, nb02_sha256, copy_sha256 = record["strategy"], entry["nb02_sha256"], entry["copy_sha256"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError(f"{manifest} cannot be read for {nb02_path.name} ({error!r}). {redo}") from error
+    if file_record(nb02_path, role="input").get("sha256") != nb02_sha256:
+        raise ValueError(f"NB02 ran again after the corrected {nb02_path.name} was made. {redo}")
+    if file_record(copy, role="input").get("sha256") != copy_sha256:
+        raise ValueError(f"The corrected copy {copy} is missing or was changed. {redo}")
+    print(f"ℹ Using the cell-count corrected copy ({strategy}) instead of the NB02 file: {copy}")
+    return copy
 
 
 def checkpoint_sidecar(path: Path) -> Path:

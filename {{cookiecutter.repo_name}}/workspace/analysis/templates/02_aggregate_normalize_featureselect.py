@@ -186,7 +186,9 @@ def _(mo):
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
-    results. Figures follow the same rule. The provenance file is kept without any comparison.
+    results. A figure that changes does not stop the notebook: the new figure is saved
+    and the earlier one is moved to a `previous/` folder. The provenance file is kept
+    without any comparison.
 
     The rule covers the final profile and the two summary tables. The checkpoints and
     `single_cell_ready.parquet` are replaced whenever they are recomputed (see

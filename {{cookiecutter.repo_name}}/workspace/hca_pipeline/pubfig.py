@@ -450,7 +450,7 @@ def pretty_feature(col: str, with_units: bool = True) -> str:
 # --------------------------------------------------------------------------- saving
 def save_figure(fig, stem, formats=("pdf", "png"), dpi: int | None = None, overwrite: bool = True) -> list[Path]:
     """Save with reproducible metadata (no timestamps). Never uses bbox_inches='tight'.
-    overwrite=False never replaces a file: it raises FileExistsError if the new figure differs
+    overwrite=False first moves a figure that differs to previous/, so nothing is lost
     (pipelines with an overwrite policy)."""
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
@@ -476,7 +476,7 @@ def save_figure(fig, stem, formats=("pdf", "png"), dpi: int | None = None, overw
             write(p)
         else:  # imported here, so that this file also runs on its own
             from hca_pipeline.io import _same_figure, _write_protected
-            _write_protected(p, write, _same_figure, overwrite=False)
+            _write_protected(p, write, _same_figure, overwrite=False, keep_previous=True)
         out.append(p)
     return out
 
@@ -487,7 +487,7 @@ def export(make_fig, stem: str, *args, outdir="figures", formats=("pdf", "svg", 
     notebook. The explained figure is left open, so the notebook displays it; the function returns
     None unless return_fig=True (a returned Figure would also print its repr in the cell).
 
-    overwrite=False never replaces a file and raises FileExistsError if the new figure differs.
+    overwrite=False first moves a figure that differs to previous/, so nothing is lost.
 
     make_fig(*args, **kwargs) must create and return a figure using new_figure() and call
     explain_text(...) for the headline and how-to-read guide."""

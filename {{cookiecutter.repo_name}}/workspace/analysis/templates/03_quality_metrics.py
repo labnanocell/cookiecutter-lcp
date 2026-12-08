@@ -514,11 +514,15 @@ def _(mo):
 
 @app.cell
 def _(PROFILES_DIR, mo, pd, print):
+    from hca_pipeline.checkpoints import active_profile_path
+
     _candidate_paths = [
         PROFILES_DIR / "outputs" / "per_well_features_selected.parquet",
         PROFILES_DIR / "outputs" / "per_well_features_selected_merged.parquet",
     ]
     INPUT_PATH = next((p for p in _candidate_paths if p.exists()), None)
+    if INPUT_PATH is not None:
+        INPUT_PATH = active_profile_path(INPUT_PATH)  # the cell-count corrected copy, if activated
     _checked_paths = "\n".join(f"- `{path}`" for path in _candidate_paths)
     print("INPUT DISCOVERY")
     for _path in _candidate_paths:
@@ -1424,7 +1428,9 @@ def _(mo):
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
-    results. Figures follow the same rule. The provenance file is kept without any comparison.
+    results. A figure that changes does not stop the notebook: the new figure is saved
+    and the earlier one is moved to a `previous/` folder. The provenance file is kept
+    without any comparison.
     """)
     return
 

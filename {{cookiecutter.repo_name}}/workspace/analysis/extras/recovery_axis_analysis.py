@@ -204,7 +204,9 @@ def _(mo):
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
-    results. Figures follow the same rule. The provenance file is kept without any comparison.
+    results. A figure that changes does not stop the notebook: the new figure is saved
+    and the earlier one is moved to a `previous/` folder. The provenance file is kept
+    without any comparison.
     """)
     return
 
@@ -343,7 +345,7 @@ def _(
 
 @app.cell
 def _(CONFIG, EXPERIMENT_ID, REPO_ROOT, print):
-    from hca_pipeline.checkpoints import single_cell_ready_path
+    from hca_pipeline.checkpoints import active_profile_path, single_cell_ready_path
 
     WORKSPACE_DIR = REPO_ROOT / "workspace"
     ANALYSIS_DIR = WORKSPACE_DIR / "analysis" / EXPERIMENT_ID
@@ -357,7 +359,7 @@ def _(CONFIG, EXPERIMENT_ID, REPO_ROOT, print):
     FIGS_DIR = ANALYSIS_DIR / "figures" / "recovery_axis"
 
     # Stops here, with the reason, if NB02 has not been rerun since its input changed.
-    INPUT_PARQUET = single_cell_ready_path(CONFIG, WORKSPACE_DIR)
+    INPUT_PARQUET = active_profile_path(single_cell_ready_path(CONFIG, WORKSPACE_DIR))
 
     for _directory in (RESULTS_DIR, FIGS_DIR):
         _directory.mkdir(parents=True, exist_ok=True)

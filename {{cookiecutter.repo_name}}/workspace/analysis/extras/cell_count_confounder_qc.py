@@ -20,9 +20,16 @@ def _(mo):
     removed and no feature is corrected automatically**.
 
     This notebook reads the NB02 checkpoints, records the evidence, and can save a
-    corrected copy of the profiles under `profiles/<experiment>/cell_count_qc/`.
-    **The other notebooks do not read that copy.** NB03 to NB07 always use the NB02
-    profile. Use the copy for your own comparison.
+    corrected copy of the profiles under `profiles/<experiment>/cell_count_qc/` and
+    **activate** it. NB03 to NB07 then analyse the copy instead of the NB02 files.
+
+    - After a decision, run **NB03** again, then NB05 to NB07. Turn on **Overwrite
+      existing outputs** there, because their results will change.
+    - **Keep** switches back to the NB02 profile.
+    - If NB02 runs again, the copy is out of date and the notebooks stop until you
+      apply a decision again.
+    - Regression corrects the well profiles only. Single-cell analysis uses the cells
+      of the wells that remain.
     """)
     return
 
@@ -58,7 +65,7 @@ def _(Path, sys):
         filter_wells,
         pca_cell_count_associations,
     )
-    from hca_pipeline.checkpoints import single_cell_ready_path
+    from hca_pipeline.checkpoints import set_active_profile, single_cell_ready_path
     from hca_pipeline.config import ExperimentConfig
     from hca_pipeline.feature_select import infer_feature_cols, select_features
     from hca_pipeline.io import write_parquet_protected
@@ -84,6 +91,7 @@ def _(Path, sys):
         normalize_per_plate_mad_robustize,
         pca_cell_count_associations,
         select_features,
+        set_active_profile,
         single_cell_ready_path,
         write_parquet_protected,
     )
@@ -127,7 +135,7 @@ def _(CACHE_DIR, CELL_COUNT_METADATA_COLUMN, CONFIG, OUTPUT_DIR, REPO_ROOT, infe
     if CELL_COUNT_METADATA_COLUMN not in df_profile:
         raise ValueError(f"NB02 output lacks {CELL_COUNT_METADATA_COLUMN}; rerun NB01 and NB02.")
     print(f"✓ Loaded canonical NB02 profile: {len(df_profile):,} wells × {len(feature_cols):,} features")
-    print(f"  This notebook does not change the NB02 profile.")
+    print("  The NB02 files are never changed by this notebook.")
     return AGGREGATED_PER_WELL, CANONICAL_PER_WELL, CANONICAL_SINGLE_CELL, CONFIG_RESOLVED, df_profile, feature_cols
 
 
@@ -203,7 +211,7 @@ def _(CELL_COUNT_METADATA_COLUMN, df_profile, mo, pd):
         value=max(1, int(_counts.quantile(0.10))), label="Manual minimum cells per well",
     )
     confirm = mo.ui.checkbox(label="I reviewed the plots and understand that cell count can be biological")
-    apply_decision = mo.ui.run_button(label="Save the corrected copy")
+    apply_decision = mo.ui.run_button(label="Apply the decision")
     mo.vstack([strategy, minimum_cells, confirm, apply_decision])
     return apply_decision, confirm, minimum_cells, strategy
 
@@ -233,6 +241,7 @@ def _(
     normalize_per_plate_mad_robustize,
     pd,
     select_features,
+    set_active_profile,
     strategy,
     timezone,
     write_parquet_protected,
@@ -250,7 +259,8 @@ def _(
         _slopes_path = QC_RESULTS_DIR / "regression_slopes.csv"
 
         if _strategy == "keep":
-            print("✓ Nothing written: the NB02 profile stays as it is.")
+            set_active_profile(PROFILE_DIR, None, "keep")
+            print("✓ NB03 to NB07 use the NB02 profile.")
         else:
             if _strategy in {"regress", "hybrid"} and evidence.classification != "technical_confounding_supported":
                 raise ValueError(
@@ -320,7 +330,12 @@ def _(
             _decision_path.write_text(json.dumps(_decision, indent=2) + "\n", encoding="utf-8")
             print(f"✓ Derived per-well checkpoint: {_pw_status} — {_per_well_path}")
             print(f"✓ Derived single-cell checkpoint: {_sc_status} — {_single_cell_path}")
-            print("NOTE: NB03 to NB07 do not read this copy; they use the NB02 profile.")
+            set_active_profile(
+                PROFILE_DIR,
+                {_per_well_path.name: _per_well_path, _single_cell_path.name: _single_cell_path},
+                _strategy,
+            )
+            print("✓ Activated. NEXT: run NB03, then NB05 to NB07, with 'Overwrite existing outputs' on.")
     return
 
 

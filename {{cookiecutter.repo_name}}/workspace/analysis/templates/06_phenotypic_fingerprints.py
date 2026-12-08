@@ -212,7 +212,9 @@ def _(mo):
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
-    results. Figures follow the same rule. The provenance file is kept without any comparison.
+    results. A figure that changes does not stop the notebook: the new figure is saved
+    and the earlier one is moved to a `previous/` folder. The provenance file is kept
+    without any comparison.
     """)
     return
 
@@ -404,11 +406,13 @@ def _(mo):
 
 @app.cell
 def _(EXPERIMENT_ID, REPO_ROOT, print):
+    from hca_pipeline.checkpoints import active_profile_path
+
     WORKSPACE_DIR = REPO_ROOT / "workspace"
     ANALYSIS_DIR = WORKSPACE_DIR / "analysis" / EXPERIMENT_ID
     PROFILE_OUTPUT_DIR = WORKSPACE_DIR / "profiles" / EXPERIMENT_ID / "outputs"
 
-    INPUT_PARQUET = PROFILE_OUTPUT_DIR / "per_well_features_selected.parquet"
+    INPUT_PARQUET = active_profile_path(PROFILE_OUTPUT_DIR / "per_well_features_selected.parquet")
 
     RESULTS_DIR = ANALYSIS_DIR / "results" / "phenotypic_fingerprints"
     FIGURES_DIR = ANALYSIS_DIR / "figures" / "phenotypic_fingerprints"
@@ -1032,11 +1036,6 @@ def _(
             _metric_spec = FINGERPRINT_METRICS[_metric_name]
             _label = f"{_grouping_level.replace('_', ' ').title()} — {_metric_name.replace('_', ' ').title()}"
             _figure_path = _grouping_figures_dir / f"{_metric_name}_heatmap.png"
-            _figure_status = (
-                "replaced" if _figure_path.exists() and CONFIG.overwrite_existing_outputs
-                else "unchanged" if _figure_path.exists()
-                else "created"
-            )
             _fig = plot_fingerprint_heatmap(
                 _matrix,
                 title=_label,
@@ -1049,7 +1048,7 @@ def _(
             )
             if _fig is not None:
                 heatmap_figs_by_label[_label] = _fig
-                print(f"  {_label}: {_figure_status} — {_figure_path}")
+                print(f"  {_label}: {_figure_path}")
 
     print(f"✓ Generated and saved {len(heatmap_figs_by_label)} fingerprint heatmap(s)")
     print(f"  Directory: {FIGURES_DIR}")
@@ -1119,11 +1118,6 @@ def _(
     # rendered and saved to disk, but kept in a dict rather than mo.vstack'd
     # all at once, to stay under marimo's output-size limit.
     radar_figs_by_label = {}
-    def _figure_status(path):
-        if not path.exists():
-            return "created"
-        return "replaced" if CONFIG.overwrite_existing_outputs else "unchanged"
-
     for _grouping_level in RADAR_GROUPINGS:
         if _grouping_level not in fingerprint_matrices:
             continue
@@ -1139,7 +1133,6 @@ def _(
             ).fillna(0)
 
             _figure_path = _grouping_figures_dir / "mean_absolute_radar_grid.png"
-            _status = _figure_status(_figure_path)
             _fig = plot_condition_radar_grid(
                 _mean_absolute,
                 title=f"{_title_prefix} — Mean absolute effect",
@@ -1150,11 +1143,10 @@ def _(
             )
             if _fig is not None:
                 radar_figs_by_label[f"{_title_prefix} — Mean absolute effect"] = _fig
-                print(f"  {_title_prefix} mean-absolute radar: {_status} — {_figure_path}")
+                print(f"  {_title_prefix} mean-absolute radar: {_figure_path}")
 
             if HAS_DOSE_AXIS:
                 _figure_path = _grouping_figures_dir / "mean_absolute_dose_overlay.png"
-                _status = _figure_status(_figure_path)
                 _fig = plot_dose_overlay_radars(
                     _mean_absolute,
                     condition_table=condition_table,
@@ -1168,10 +1160,9 @@ def _(
                 )
                 if _fig is not None:
                     radar_figs_by_label[f"{_title_prefix} — Dose overlays"] = _fig
-                    print(f"  {_title_prefix} dose-overlay radar: {_status} — {_figure_path}")
+                    print(f"  {_title_prefix} dose-overlay radar: {_figure_path}")
 
             _figure_path = _grouping_figures_dir / "relative_shape_radar_grid.png"
-            _status = _figure_status(_figure_path)
             _fig = plot_condition_radar_grid(
                 _relative_shape,
                 title=f"{_title_prefix} — Relative fingerprint shape",
@@ -1182,11 +1173,10 @@ def _(
             )
             if _fig is not None:
                 radar_figs_by_label[f"{_title_prefix} — Relative fingerprint shape"] = _fig
-                print(f"  {_title_prefix} relative-shape radar: {_status} — {_figure_path}")
+                print(f"  {_title_prefix} relative-shape radar: {_figure_path}")
 
         if not _fraction_altered.empty:
             _figure_path = _grouping_figures_dir / "fraction_altered_radar_grid.png"
-            _status = _figure_status(_figure_path)
             _fig = plot_condition_radar_grid(
                 _fraction_altered,
                 title=f"{_title_prefix} — Fraction of altered features",
@@ -1197,7 +1187,7 @@ def _(
             )
             if _fig is not None:
                 radar_figs_by_label[f"{_title_prefix} — Fraction of altered features"] = _fig
-                print(f"  {_title_prefix} fraction-altered radar: {_status} — {_figure_path}")
+                print(f"  {_title_prefix} fraction-altered radar: {_figure_path}")
 
     print(f"✓ Radar plots generated for {len(RADAR_GROUPINGS)} grouping level(s).")
     return (radar_figs_by_label,)
@@ -1515,7 +1505,7 @@ def _(
         },
     }
 
-    _declared_outputs = sorted(RESULTS_DIR.rglob("*.csv")) + sorted(FIGURES_DIR.rglob("*.png"))
+    _declared_outputs = sorted(RESULTS_DIR.rglob("*.csv")) + sorted(p for p in FIGURES_DIR.rglob("*.png") if p.parent.name != "previous")
     provenance = canonicalize_provenance(
         provenance,
         notebook="05_phenotypic_fingerprints.py",
