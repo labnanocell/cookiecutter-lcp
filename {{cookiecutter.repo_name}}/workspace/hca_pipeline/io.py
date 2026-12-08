@@ -11,7 +11,7 @@ opts in via ``overwrite=True``.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
 
 import sqlite3
 
@@ -70,6 +70,46 @@ def select_single_cell_input(discovered: dict[str, list[Path]]) -> tuple[str | N
     return None, []
 
 
+def nucleus_link(cytoplasm_columns: Iterable[str], nuclei_columns: Iterable[str]) -> tuple[str, str]:
+    """Return the columns that link each cytoplasm to its own nucleus, without the table name.
+
+    Parameters
+    ----------
+    cytoplasm_columns, nuclei_columns : iterable of str
+        Column names of the Cytoplasm and Nuclei tables, with the table name
+        (``Cytoplasm_Parent_Nuclei``, ExportToDatabase) or without it (``Parent_Nuclei``, ExportToSpreadsheet).
+
+    Returns
+    -------
+    tuple of str
+        The cytoplasm column and the nuclei column that hold the same number for a cytoplasm and its nucleus:
+
+        - ``("Parent_Nuclei", "Number_Object_Number")`` when the cytoplasm was made from the final nuclei;
+        - ``("Parent_NucleiWithBorders", "Parent_NucleiWithBorders")`` when the pipeline filtered the
+          nuclei (``NucleiWithBorders`` -> ``Nuclei``) and made the cytoplasm from the nuclei before the
+          filter. The filter numbers the nuclei again, so only the number from before the filter matches
+          (issue #22).
+
+    Raises
+    ------
+    ValueError
+        If neither pair is present. Matching the number from before the filter to the new nucleus
+        number would give cells the nucleus of another cell.
+    """
+    cytoplasm = {c.removeprefix("Cytoplasm_") for c in cytoplasm_columns}
+    nuclei = {c.removeprefix("Nuclei_") for c in nuclei_columns}
+    if "Parent_Nuclei" in cytoplasm and "Number_Object_Number" in nuclei:
+        return "Parent_Nuclei", "Number_Object_Number"
+    if "Parent_NucleiWithBorders" in cytoplasm and "Parent_NucleiWithBorders" in nuclei:
+        return "Parent_NucleiWithBorders", "Parent_NucleiWithBorders"
+    raise ValueError(
+        "Cannot find the nucleus of each cytoplasm. The Cytoplasm table needs Parent_Nuclei, or the Cytoplasm "
+        "and Nuclei tables both need Parent_NucleiWithBorders. Parent columns found: "
+        f"Cytoplasm {sorted(c for c in cytoplasm if c.startswith('Parent_'))}, "
+        f"Nuclei {sorted(c for c in nuclei if c.startswith('Parent_'))}."
+    )
+
+
 def _read_cellprofiler_tables(
     tables: dict[str, pd.DataFrame],
     *,
@@ -93,18 +133,13 @@ def _read_cellprofiler_tables(
 
     cell_object = "Cells_Number_Object_Number"
     cyto_cell = "Cytoplasm_Parent_Cells"
-    nuclei_object = "Nuclei_Number_Object_Number"
-    cyto_nucleus = next(
-        (c for c in ("Cytoplasm_Parent_Nuclei", "Cytoplasm_Parent_NucleiWithBorders") if c in cytoplasm),
-        None,
-    )
+    cyto_nucleus, nucleus_key = nucleus_link(cytoplasm.columns, nuclei.columns)
+    cyto_nucleus, nucleus_key = f"Cytoplasm_{cyto_nucleus}", f"Nuclei_{nucleus_key}"
     missing_links = [
         name
         for name, present in (
             (cell_object, cell_object in cells),
             (cyto_cell, cyto_cell in cytoplasm),
-            (nuclei_object, nuclei_object in nuclei),
-            ("Cytoplasm_Parent_Nuclei*", cyto_nucleus is not None),
         )
         if not present
     ]
@@ -121,7 +156,7 @@ def _read_cellprofiler_tables(
     merged = merged.merge(
         nuclei,
         left_on=["ImageNumber", cyto_nucleus],
-        right_on=["ImageNumber", nuclei_object],
+        right_on=["ImageNumber", nucleus_key],
         how="inner",
         validate="one_to_one",
     )
