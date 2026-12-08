@@ -340,6 +340,9 @@ NB02 saves the normalization control, the manual well exclusions and its thresho
 `experiment_config.json` and fills them in again in the next session, so an excluded well
 stays excluded until you delete its line.
 
+NB07 and `recovery_axis_analysis.py` check `single_cell_ready.parquet` against its settings
+file. They stop and name the change if NB02 has to be run again.
+
 - A missing or unreadable settings file, or a checkpoint whose size changed after it was
   written, also means: compute again. A run that stops while it writes a file leaves no
   settings file for it.

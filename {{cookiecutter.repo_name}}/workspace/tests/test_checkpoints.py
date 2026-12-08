@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -13,6 +14,7 @@ from hca_pipeline.checkpoints import (
     checkpoint_sidecar,
     checkpoint_stale_reason,
     nb02_checkpoint_settings,
+    single_cell_ready_path,
     writing_checkpoint,
 )
 from hca_pipeline.config import ExperimentConfig
@@ -158,6 +160,52 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(
             parse_well_exclusions("P1:B2\n\nB03\n"), ({"P1": ["B02"]}, ["B03"])
         )
+
+
+class SingleCellReadyTests(unittest.TestCase):
+    """NB07 reads this file; it must not use one that NB02 would now write differently."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        self.config = ExperimentConfig(experiment_id="E")
+        self.source = root / "analysis/E/outputs/single_cell_profiles_qc.parquet"
+        self.ready = root / "profiles/E/outputs/single_cell_ready.parquet"
+        metadata = root / "metadata/E"
+        for directory in (self.source.parent, self.ready.parent, metadata / "platemap"):
+            directory.mkdir(parents=True)
+        self.source.write_bytes(b"cells v1")
+        (metadata / "barcode_platemap.csv").write_text(
+            "Assay_Plate_Barcode,Plate_Map_Name\nP1,map.csv\n", encoding="utf-8")
+        (metadata / "platemap/map.csv").write_text(LAYOUT, encoding="utf-8")
+        self.root = root
+        settings = nb02_checkpoint_settings(
+            self.config, input_sha256=file_record(self.source, role="input")["sha256"], plates=["P1"],
+            barcode_platemap_csv=metadata / "barcode_platemap.csv", platemap_dir=metadata / "platemap",
+            exclude_wells={}, norm_control="negcon", max_missing_fraction=0.2, mad_epsilon=1e-3,
+            max_normalized_magnitude=100.0,
+        )["ready"]
+        with writing_checkpoint(self.ready, settings):
+            self.ready.write_bytes(b"ready")
+
+    def test_current_file_is_returned(self):
+        self.assertEqual(single_cell_ready_path(self.config, self.root), self.ready)
+
+    def test_new_input_or_new_exclusion_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "exclude_wells"):
+            single_cell_ready_path(replace(self.config, exclude_wells=["P1:B02"]), self.root)
+        self.source.write_bytes(b"cells v2")
+        with self.assertRaisesRegex(ValueError, "input_sha256.*\n?Run NB02 again"):
+            single_cell_ready_path(self.config, self.root)
+
+    def test_file_without_settings_or_missing_file_is_refused(self):
+        checkpoint_sidecar(self.ready).unlink()
+        with self.assertRaisesRegex(ValueError, "no settings file"):
+            single_cell_ready_path(self.config, self.root)
+        self.ready.unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "Run NB02 first"):
+            single_cell_ready_path(self.config, self.root)
 
 
 if __name__ == "__main__":

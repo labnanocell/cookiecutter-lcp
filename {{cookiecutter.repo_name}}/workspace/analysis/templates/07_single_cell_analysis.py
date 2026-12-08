@@ -289,34 +289,26 @@ def _(REPO_ROOT, experiment_id_input, loaded_config, overwrite_input, print, ran
 
 
 @app.cell
-def _(EXPERIMENT_ID, REPO_ROOT, print):
+def _(CONFIG, EXPERIMENT_ID, REPO_ROOT, print):
+    from hca_pipeline.checkpoints import single_cell_ready_path
+
     WORKSPACE_DIR = REPO_ROOT / "workspace"
     ANALYSIS_DIR = WORKSPACE_DIR / "analysis" / EXPERIMENT_ID
     PROFILES_DIR = WORKSPACE_DIR / "profiles" / EXPERIMENT_ID
 
     PROFILES_OUT_DIR = PROFILES_DIR / "outputs"
-    CACHE_DIR = PROFILES_OUT_DIR / "cache"
     FIGS_DIR = ANALYSIS_DIR / "figures" / "single_cell"
     RESULTS_DIR = ANALYSIS_DIR / "results"
 
     for _d in (FIGS_DIR, RESULTS_DIR):
         _d.mkdir(parents=True, exist_ok=True)
 
-    INPUT_PARQUET = PROFILES_OUT_DIR / "single_cell_ready.parquet"
-    _legacy_input = CACHE_DIR / "single_cell_ready.parquet"
-    if not INPUT_PARQUET.exists() and _legacy_input.exists():
-        INPUT_PARQUET = _legacy_input
-        print(
-            "  ℹ Using the legacy NB02 cache location for compatibility. "
-            "Rerun NB02 once to promote this file to a declared output."
-        )
+    # Stops here, with the reason, if NB02 has not been rerun since its input changed.
+    INPUT_PARQUET = single_cell_ready_path(CONFIG, WORKSPACE_DIR)
     LDA_LOADINGS_CSV = RESULTS_DIR / "lda_loadings.csv"
     SHAP_SUMMARY_CSV = RESULTS_DIR / "shap_summary.csv"
     CLF_REPORT_CSV = RESULTS_DIR / "lgbm_classification_report.csv"
     PER_WELL_PARQUET = PROFILES_OUT_DIR / "per_well_features_selected.parquet"
-
-    if not INPUT_PARQUET.exists():
-        raise FileNotFoundError(f"Input not found: {INPUT_PARQUET}\nRun NB02 first.")
 
     print(f"  Input:  {INPUT_PARQUET}")
     return (

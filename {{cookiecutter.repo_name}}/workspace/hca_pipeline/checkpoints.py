@@ -15,7 +15,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from .config import ExperimentConfig
 from .feature_select import DEFAULT_FEATURE_SELECT_OPERATIONS
-from .metadata import read_barcode_platemap
+from .metadata import parse_well_exclusions, read_barcode_platemap
 from .provenance import file_record
 
 # shortcut: code and library versions are not recorded, so raise this number by hand when a
@@ -111,6 +111,54 @@ def nb02_checkpoint_settings(
         "normalized": normalized,
         "feature_selected": feature_selected,
     }
+
+
+def single_cell_ready_path(config: ExperimentConfig, workspace_dir: Path) -> Path:
+    """Return NB02's ``single_cell_ready.parquet`` after checking that it is current.
+
+    Parameters
+    ----------
+    config : ExperimentConfig
+        Saved configuration; NB02 stores the plate list and well exclusions in it.
+    workspace_dir : Path
+        The project's ``workspace`` folder.
+
+    Raises
+    ------
+    FileNotFoundError
+        NB02 has not written the file.
+    ValueError
+        The input, a platemap, the plate list or the well exclusions changed after
+        NB02 wrote the file, or the file has no settings file.
+    """
+    workspace_dir, experiment = Path(workspace_dir), config.experiment_id
+    path = workspace_dir / "profiles" / experiment / "outputs" / "single_cell_ready.parquet"
+    if not path.is_file():
+        raise FileNotFoundError(f"Input not found: {path}\nRun NB02 first.")
+
+    inputs = workspace_dir / "analysis" / experiment / "outputs"
+    source = inputs / "single_cell_profiles_qc.parquet"
+    if not source.is_file():
+        source = source.with_suffix(".csv")
+    try:
+        written_for = json.loads(checkpoint_sidecar(path).read_text(encoding="utf-8"))["settings"]["plates"]
+    except (OSError, ValueError, KeyError, TypeError):
+        written_for = []  # checkpoint_stale_reason reports the missing or unreadable file
+
+    metadata = workspace_dir / "metadata" / experiment
+    current = nb02_checkpoint_settings(
+        config,
+        input_sha256=file_record(source, role="input").get("sha256", "missing"),
+        plates=config.included_plates or written_for,
+        barcode_platemap_csv=metadata / "barcode_platemap.csv",
+        platemap_dir=metadata / "platemap",
+        exclude_wells=parse_well_exclusions("\n".join(config.exclude_wells))[0],
+        norm_control="", max_missing_fraction=0, mad_epsilon=0, max_normalized_magnitude=0,
+    )["ready"]  # the normalization settings do not affect this file
+    reason = checkpoint_stale_reason(path, current)
+    if reason:
+        raise ValueError(f"{path.name} is out of date: {reason}.\nRun NB02 again.")
+    return path
 
 
 def checkpoint_sidecar(path: Path) -> Path:

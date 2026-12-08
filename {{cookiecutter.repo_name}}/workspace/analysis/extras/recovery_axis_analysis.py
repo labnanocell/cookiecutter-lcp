@@ -342,7 +342,9 @@ def _(
 
 
 @app.cell
-def _(EXPERIMENT_ID, REPO_ROOT, print):
+def _(CONFIG, EXPERIMENT_ID, REPO_ROOT, print):
+    from hca_pipeline.checkpoints import single_cell_ready_path
+
     WORKSPACE_DIR = REPO_ROOT / "workspace"
     ANALYSIS_DIR = WORKSPACE_DIR / "analysis" / EXPERIMENT_ID
     PROFILES_DIR = WORKSPACE_DIR / "profiles" / EXPERIMENT_ID
@@ -354,14 +356,8 @@ def _(EXPERIMENT_ID, REPO_ROOT, print):
     RESULTS_DIR = ANALYSIS_DIR / "results" / "recovery_axis"
     FIGS_DIR = ANALYSIS_DIR / "figures" / "recovery_axis"
 
-    INPUT_PARQUET = PROFILES_OUT_DIR / "single_cell_ready.parquet"
-    _legacy_input = PROFILES_OUT_DIR / "cache" / "single_cell_ready.parquet"
-    if not INPUT_PARQUET.exists() and _legacy_input.exists():
-        INPUT_PARQUET = _legacy_input
-        print(
-            "  ℹ Using the legacy NB02 cache location for compatibility. "
-            "Rerun NB02 once to promote this file to a declared output."
-        )
+    # Stops here, with the reason, if NB02 has not been rerun since its input changed.
+    INPUT_PARQUET = single_cell_ready_path(CONFIG, WORKSPACE_DIR)
 
     for _directory in (RESULTS_DIR, FIGS_DIR):
         _directory.mkdir(parents=True, exist_ok=True)
