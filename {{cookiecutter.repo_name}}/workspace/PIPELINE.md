@@ -37,7 +37,7 @@ of those notebooks as a substitute for actually reviewing them.
 | 1 | `01_data_qc.py` | `outputs/parquet/*.parquet` (from `00_convert_to_parquet.py`); optional raw images | `results/data_qc/excluded_sites.csv`, `excluded_cells.parquet`, `site_qc.csv`, `cell_qc.parquet`, DNA-content tables, `figures/data_qc/*.pdf`, `*.png` | Flags only: image QC (blur, saturation per site and channel), single-cell QC with coSMicQC, DNA-content (G1/G2) check; montages and cell crops for review — see [Data QC (NB00)](#data-qc-nb00) |
 | 1 of 6 | `01_samples_retrieval.py` | NB00 Parquet files in `outputs/parquet/` (fallback for legacy experiments: SQLite or single-cell CSV in `backend/`); optional NB00 `site_qc.csv` and `cell_qc.parquet` (and the image-quality extra's `excluded_sites.csv`) | `single_cell_profiles_qc.parquet` (+ `Metadata_image_qc`, `Metadata_profile_qc`) | Read/consolidate all discovered plates, label every cell pass/fail from NB00 (and the image-quality extra) and remove the failing cells (checkboxes), select the analysis plate scope, check required-reference coverage, structural sanity checks (SC-01→SC-05) |
 | 2 of 6 | `02_aggregate_normalize_featureselect.py` | `single_cell_profiles_qc.parquet` | `per_well_features_selected.parquet` | Filter to NB01's selected plate scope, annotate with platemap, aggregate to well-level, mad_robustize normalization, feature selection (SC-06→SC-10) |
-| 3 of 6 | `03_quality_metrics.py` | `per_well_features_selected.parquet` | `results/quality_metrics/*.csv`, `figures/quality_metrics/*.png` | Percent Replicating, mAP, batch assessment, dose-response, Go/No-Go decision (SC-18→SC-22) — runs **before** biological interpretation, so profiling/fingerprints/single-cell analysis only happen on data that already cleared the replicate-signal bar |
+| 3 of 6 | `03_quality_metrics.py` | `per_well_features_selected.parquet` | `results/quality_metrics/*.csv`, `figures/quality_metrics/*.png` | Activity mAP vs controls, cross-plate replicate mAP, dose trend, Percent Replicating (secondary), Go/No-Go decision (SC-18→SC-22) — runs **before** biological interpretation, so profiling/fingerprints/single-cell analysis only happen on data whose controls already passed |
 | 4 of 6 | `04_phenotypic_profiling.py` | `per_well_features_selected.parquet` | LDA/PCA/UMAP figures, models, CSVs | PCA, UMAP, LDA with leave-one-plate-out CV, Cohen's d, KMeans clustering, uncorrected-vs-Harmony comparison (SC-11→SC-13) |
 | 5 of 6 | `05_phenotypic_fingerprints.py` | `per_well_features_selected.parquet` | `results/phenotypic_fingerprints/*`, `figures/phenotypic_fingerprints/*` | Feature taxonomy, per-condition Cohen's d fingerprints, heatmaps/radar plots — dose-optional |
 | 6 of 6 | `06_single_cell_analysis.py` | `single_cell_ready.parquet` (NB02 cache) | SHAP CSVs, classification report, single-cell figures | Single-cell PCA/UMAP, HDBSCAN + KMeans clustering, LightGBM + SHAP, Mahalanobis distance (SC-14→SC-17) |
@@ -74,11 +74,24 @@ Go/No-Go decision based on:
 
 | Check | ID | Critical? | Pass condition |
 |-------|----|-----------|----------------|
-| Control validation | SC-19 | Yes | Negcon PR ≤ 0.10 AND poscon PR > 0.50 |
-| PR fraction | PR-25% | Yes | ≥ 25% of treatments pass PR per plate |
-| Batch effect | SC-20 | No | < 30% PR drop cross-plate (meaningful only) |
-| Dose-response | SC-21 | No | Monotonic dose-response for multi-dose treatments (skipped if no dose axis) |
+| Profile integrity | SC-18 | Yes | One finite profile per well with complete metadata |
 | Phenotype detectability | SC-22 | Yes | Every positive control is active at one or more doses AND the pseudo-treatment is not active |
+| Cross-plate reproducibility | SC-20 | No | Every active condition on 2+ plates has cross-plate replicate mAP with q < 0.05 |
+| Dose trend | SC-21 | No | Every treatment with 3+ doses and an active dose: highest dose active AND Spearman correlation of effect size with dose ≥ 0.5 |
+| Control Percent Replicating | SC-19 | No | Per plate: negcon PR ≤ 0.10 AND poscon PR > 0.50 |
+| PR fraction | PR-25% | No | Per plate: ≥ 25% of treatments pass PR |
+
+The limits of SC-20, SC-21, SC-19 and PR-25% are our own choices; q < 0.05 follows the copairs recipe.
+Percent Replicating (PR) is secondary because Live Cell Painting designs often have 3–4 replicates per plate.
+
+A check is PASS, FAIL (critical), WARN (non-critical) or NOT TESTABLE. NOT TESTABLE means the design gives
+no evidence (no positive control, one plate, fewer than 3 doses); it is never counted as a pass.
+
+| Decision | When |
+|----------|------|
+| NO-GO | A critical check fails or is not testable |
+| GO WITH CAUTION | Critical checks pass; at least one warning |
+| GO | Critical checks pass; no warning (not-testable non-critical checks are named in the rationale) |
 
 **Activity (NB03, Application D).** A *condition* is one treatment at one dose (the treatment alone if
 there is no dose). Its replicate wells are ranked against the negative-control wells only (copairs
@@ -93,7 +106,7 @@ more control wells a random half is very rarely called active (with 4, in about 
 
 | Metric | Question | Range | Good signal | Reference |
 |--------|----------|-------|-------------|-----------|
-| PR (Percent Replicating) | What fraction of treatments replicate above null? | 0–1 | > 0.25 | Caicedo et al. 2020 [doi:10.1038/s41592-020-0851-3] |
+| PR (Percent Replicating, secondary) | What fraction of treatments replicate above null? | 0–1 | > 0.25 | Caicedo et al. 2020 [doi:10.1038/s41592-020-0851-3] |
 | PM (Percent Matching) | What fraction of profiles match same treatment? | 0–1 | > 0.50 | Caicedo et al. 2020 |
 | mAP (Mean Average Precision) | How well can we retrieve replicates from ranking? | 0–1 | > 0.50, FDR-significant | Kalinin et al. 2025 [doi:10.1038/s41467-025-60306-2] |
 

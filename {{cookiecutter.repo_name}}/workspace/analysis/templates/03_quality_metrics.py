@@ -43,7 +43,8 @@ def _(mo):
     Live Cell Painting experiment (Acridine Orange dye, GFP/PI channels)
     produces reproducible, distinguishable phenotypic profiles, then
     combines four applications and a final decision into checks **SC-19
-    through SC-22**.
+    through SC-22**. mAP decides; PR is a secondary number, because Live Cell
+    Painting designs often have only 3–4 replicates per plate.
 
     | Metric | Question it answers | Range | Good signal |
     |--------|---------------------|-------|-------------|
@@ -59,7 +60,7 @@ def _(mo):
     - **Phenotypic consistency (PC mAP):** positives are replicate profiles of
       the same treatment (or the same treatment–dose); asks whether replicates
       retrieve one another. Applications A–C use this meaning. In Application C,
-      PC mAP measures replicate consistency *within each dose*; dose ordering is
+      PC mAP measures replicate consistency *within each dose*; the dose trend is
       assessed separately by SC-21.
     - **Phenotypic activity (activity mAP):** positives are replicate wells of
       the same treatment and dose, negatives are negative-control wells only;
@@ -80,10 +81,10 @@ def _(mo):
 
     | Application | Question | Check |
     |---|---|---|
-    | A: Per-plate QC | Does each plate independently show replicate consistency? | SC-19 |
-    | B: Cross-plate batch | Do replicates agree across plates? Is there a batch effect? | SC-20 |
-    | C: Dose-response | Do increasing doses show consistent ordering? | SC-21 |
-    | D: Treatment vs control | Can each treatment and dose be distinguished from negative controls? | SC-22 |
+    | A: Per-plate QC | Does each plate independently show replicate consistency (PR)? | SC-19, PR-25% (secondary) |
+    | B: Cross-plate batch | Do replicates agree across plates? | descriptive; SC-20 is computed in D |
+    | C: Dose-response | How similar are the profiles of different doses? | descriptive; SC-21 is computed in D |
+    | D: Treatment vs control | Can each treatment and dose be distinguished from negative controls, on other plates too, and more so at higher doses? | **SC-22** (critical), SC-20, SC-21 |
 
     Section 8 (time-course) and Application B (cross-plate) run
     conditionally — automatically skipped with an informative message when
@@ -344,17 +345,17 @@ def _(mo):
     )
     pr_fraction_threshold_input = mo.ui.number(
         value=0.25, start=0.0, stop=1.0, step=0.01,
-        label="PR-fraction threshold — minimum fraction of treatments passing PR per plate",
+        label="PR-fraction threshold — minimum fraction of treatments passing PR per plate (secondary, local)",
     )
     negcon_pr_threshold_input = mo.ui.number(
-        value=0.10, start=0.0, stop=1.0, step=0.01, label="Negcon PR should be ≤ this",
+        value=0.10, start=0.0, stop=1.0, step=0.01, label="Negcon PR should be ≤ this (secondary, local)",
     )
     poscon_pr_threshold_input = mo.ui.number(
-        value=0.50, start=0.0, stop=1.0, step=0.01, label="Poscon PR should be > this",
+        value=0.50, start=0.0, stop=1.0, step=0.01, label="Poscon PR should be > this (secondary, local)",
     )
     batch_drop_threshold_input = mo.ui.number(
         value=0.30, start=0.0, stop=1.0, step=0.01,
-        label="Cross-plate PR drop > this ⇒ batch effect",
+        label="Mark a cross-plate PR drop larger than this (descriptive only)",
     )
     min_reps_for_pr_input = mo.ui.number(
         value=5, start=2, stop=1000, step=1,
@@ -362,7 +363,7 @@ def _(mo):
     )
     min_within_pr_for_flag_input = mo.ui.number(
         value=0.30, start=0.0, stop=1.0, step=0.01,
-        label="Only flag a batch effect if within-plate PR exceeds this",
+        label="Mark a PR drop only if within-plate PR exceeds this (descriptive only)",
     )
     methodology_settings = mo.accordion(
         {
@@ -445,7 +446,7 @@ def _(
             | Minimum plate PR fraction | {PR_FRACTION_THRESHOLD:.2f} |
             | Negative-control PR maximum | {NEGCON_PR_THRESHOLD:.2f} |
             | Positive-control PR minimum | {POSCON_PR_THRESHOLD:.2f} |
-            | Cross-plate PR-drop warning | {BATCH_DROP_THRESHOLD:.2f} |
+            | Cross-plate PR-drop mark (descriptive) | {BATCH_DROP_THRESHOLD:.2f} |
             | Minimum replicates for stable PR | {MIN_REPS_FOR_PR} |
             """
         ),
@@ -608,7 +609,7 @@ def _(CONFIG, df, mo, pd, print):
     if n_poscon_wells == 0:
         print(
             "  ⚠ No configured positive-control wells were found. QC will continue so the "
-            "missing evidence is recorded as an explicit critical FAIL."
+            "critical check is recorded as NOT TESTABLE (the decision is then NO-GO)."
         )
     mo.vstack(
         [
@@ -618,8 +619,8 @@ def _(CONFIG, df, mo, pd, print):
 
                 Negative controls define the activity reference and are required
                 to continue. Positive controls validate that the assay can produce
-                a detectable phenotype; if absent, the notebook continues only to
-                record that missing evidence as a critical QC failure.
+                a detectable phenotype; if absent, the critical check SC-22 is
+                NOT TESTABLE and the decision is NO-GO.
                 """
             ),
             control_inventory,
@@ -784,18 +785,19 @@ def _(mo):
 
     **Question:** Does each plate independently show replicate consistency?
 
-    For each plate: within-plate PR, within-plate PM, and within-plate
-    **phenotypic-consistency mAP (PC mAP)**
-    (from-scratch + copairs, cross-validated). **SC-19**: negcon PR ≤
-    threshold, poscon PR > threshold.
+    **What:** for each plate, PR, PM and **phenotypic-consistency mAP
+    (PC mAP)** (from-scratch + copairs, cross-validated). **SC-19**: negcon PR
+    ≤ threshold and poscon PR > threshold. **PR-25%**: enough treatments pass
+    PR on each plate.
 
-    **How to read SC-19:** PASS requires both control classes to be present on
-    every plate and to satisfy their configured consistency rules. Missing
-    negative or positive controls produce FAIL rather than an automatic pass.
-    A failure is critical: inspect the platemap/control vocabulary and control
-    wells before interpreting treatment phenotypes. SC-19 evaluates replicate
-    consistency, not activity relative to control; positive-control activity is
-    evaluated separately in SC-22.
+    **Reason:** a quick view of each plate. These checks are **secondary**:
+    they can give a warning, never a NO-GO. With 3–4 replicates PR is
+    unstable, and it can fail on a good plate when the positive control and a
+    compound share a phenotype. Positive-control activity (SC-22) decides.
+
+    **Assumptions:** PR treats all doses of a treatment as replicates of each
+    other, so a real dose response lowers it. A control with one well on a
+    plate makes SC-19 NOT TESTABLE.
     """)
     return
 
@@ -834,7 +836,7 @@ def _(
         | ~qc_result["sc19_status"]["poscon_available"]
     ]
     if not _missing_control_evidence.empty:
-        print("\nSC-19 FAIL — one or more plates lack evaluable negative- or positive-control profiles")
+        print("\nSC-19 NOT TESTABLE — one or more plates lack a replicated negative or positive control")
     print("\n--- Percent Matching (PM), per plate ---")
     print(qc_result["pm_results"].to_string(index=False))
     print("\n--- Per-plate PR ---")
@@ -877,21 +879,17 @@ def _(mo):
     mo.md(r"""
     ## 5 — Application B: Cross-plate batch assessment
 
-    **Question:** Do replicates agree across plates? Is there a batch
-    effect? Only runs when more than one plate is present — otherwise
-    `run_cross_plate_batch` returns a `{"message": ...}` sentinel and this
-    section reports that it was skipped. **SC-20**: cross-plate PR drop
-    below the configured threshold (non-critical / warning-level check).
+    **Question:** Do replicates agree across plates? Only runs when more than
+    one plate is present — otherwise `run_cross_plate_batch` returns a
+    `{"message": ...}` sentinel and this section reports that it was skipped.
 
     Here, both within- and cross-plate mAP are **PC mAP**: positives are the
-    same treatment, with the cross-plate calculation requiring positives to
-    come from different plates.
+    same treatment (all doses), negatives are all other treatments, and the
+    cross-plate calculation requires positives from different plates. The PR
+    drop is also shown.
 
-    **How to read SC-20:** SKIP is the correct result for a single plate, not a
-    failure. With multiple plates, WARN means cross-plate consistency drops
-    beyond the configured limit for otherwise reproducible treatments. This is
-    evidence of technical plate structure, not proof that biological effects
-    are absent.
+    This section is **descriptive**. The check **SC-20** uses a stricter
+    question, per treatment and dose, and is computed in section 7.
     """)
     return
 
@@ -919,7 +917,7 @@ def _(
     )
 
     if "message" in batch_result:
-        print(f"SC-20 SKIP — {batch_result['message']}")
+        print(batch_result["message"])
     else:
         print("=== Application B: Cross-Plate Batch Assessment ===\n")
         print(f"Plates: {batch_result['n_plates']}")
@@ -929,10 +927,8 @@ def _(
         print(batch_result["batch_assessment"][["treatment", "within_plate_pr", "cross_plate_pr",
             "pr_drop_pct", "cross_plate_map", "batch_effect_meaningful"]].to_string(index=False))
         _sc20 = batch_result["sc20_status"]
-        print("\n--- SC-20 ---")
-        print(f"  Meaningful batch-affected: {_sc20['n_batch_affected']}")
-        print(f"  Affected: {_sc20['batch_affected_treatments']}")
-        print(f"  SC-20: {'PASS' if _sc20['sc20_pass'] else 'WARN'}")
+        print("\n--- Large PR drop (descriptive) ---")
+        print(f"  {_sc20['n_batch_affected']} treatment(s): {_sc20['batch_affected_treatments']}")
     return (batch_result,)
 
 
@@ -957,22 +953,17 @@ def _(mo):
     mo.md(r"""
     ## 6 — Application C: Dose-response consistency
 
-    **Question:** Do increasing doses show consistent ordering in profile
-    space? Auto-detects treatments with multiple concentrations. Only runs
-    when a concentration column is present and multi-dose treatments are
-    detected — otherwise skipped with a message. **SC-21**: adjacent doses
-    should correlate higher than non-adjacent doses (monotonicity,
-    non-critical / informational check).
+    **Question:** How similar are the profiles of different doses?
+    Auto-detects treatments with multiple concentrations. Only runs when a
+    concentration column is present — otherwise skipped with a message.
 
     The displayed dose-retrieval score is **PC mAP**: positives are replicates
     of the same treatment–dose and negatives are other doses of that treatment.
-    It measures within-dose consistency, not dose monotonicity or MoA
+    It measures within-dose consistency, not a dose trend or MoA
     distinctiveness.
 
-    **How to read SC-21:** PASS supports orderly dose-related change; WARN
-    identifies a non-monotonic series to inspect; SKIP means the design has no
-    evaluable multi-dose treatment. It is informational and does not determine
-    whether a phenotype is active.
+    This section is **descriptive**. The check **SC-21** (does the effect rise
+    with dose?) is computed in section 7.
     """)
     return
 
@@ -985,7 +976,7 @@ def _(CONFIG, NULL_SIZE, RANDOM_STATE, df, feat_cols, print, run_dose_response):
     )
 
     if "message" in dose_result:
-        print(f"SC-21 SKIP — {dose_result['message']}")
+        print(dose_result["message"])
     else:
         print("=== Application C: Dose-Response ===\n")
         print(f"Multi-dose treatments: {dose_result['multi_dose_treatments']}")
@@ -993,8 +984,6 @@ def _(CONFIG, NULL_SIZE, RANDOM_STATE, df, feat_cols, print, run_dose_response):
             print(f"\n{_r['treatment']} ({_r['n_doses']} doses: {_r['doses']})")
             print(f"  Mean pairwise corr: {_r['mean_pairwise_corr']:.3f}")
             print(f"  Adjacent: {_r['adjacent_corr_mean']:.3f}" if _r["adjacent_corr_mean"] is not None else "  Adjacent: N/A")
-        print("\n--- SC-21 ---")
-        print(dose_result["sc21_status"].to_string(index=False))
         if dose_result["dose_map"] is not None:
             print("\n--- Dose-level phenotypic-consistency mAP (PC mAP) ---")
             print(
@@ -1047,7 +1036,7 @@ def _(mo):
     there are enough control wells. With 2 replicates and 4 or fewer control
     wells, noise is called active far more often than 1 time in 20.
 
-    **SC-22** has two parts. (1) Every positive-control treatment is active at
+    **SC-22** (critical) has two parts. (1) Every positive-control treatment is active at
     one or more of its doses. (2) A **pseudo-treatment** is not active: on each
     plate a random half of the negative-control wells (seeded) is labelled as a
     fake treatment and tested against the other control wells. Inactive tested
@@ -1072,12 +1061,42 @@ def _(mo):
     - **Low d + Low activity mAP** — no detectable phenotypic signature, or changes indistinguishable from the negative control.
 
     **How to read SC-22:** a FAIL means that a positive control is not active,
-    that the fake treatment made from control wells is called active, or that
-    one of the two could not be evaluated (never a PASS). Review the control
-    wells and the platemap. A PASS of the fake treatment is weak evidence: with
+    or that the fake treatment made from control wells is called active.
+    NOT TESTABLE means that one of the two could not be evaluated: no positive
+    control, a positive control with one well, or too few control wells. Both
+    give NO-GO. Review the control wells and the platemap. A PASS of the fake treatment is weak evidence: with
     6 or more control wells a random half is very rarely called active. With
     only 4 control wells it happens by chance in about 1 run in 5. Do not
     change the seed to get a PASS, and do not silently relabel controls.
+
+    ### SC-20 — Do active conditions reproduce on other plates?
+
+    **What:** the same activity test, but each well may only retrieve wells of
+    its condition on **other** plates (cross-plate replicate mAP). SC-20 warns
+    if an active condition has q ≥ 0.05 in this test.
+
+    **Reason:** a phenotype that is seen only within a plate can be a plate or
+    position effect.
+
+    **Assumptions:** two or more plates, and enough control wells. This test
+    uses fewer positive pairs than the activity test, so a weak phenotype with
+    few control wells can warn without a plate effect (about 1 time in 6 in a
+    simulation with 2 replicates and 4 control wells per plate). One plate
+    gives NOT TESTABLE.
+
+    ### SC-21 — Does the effect rise with dose?
+
+    **What:** for each treatment with 3 or more doses, "rising" means that the
+    highest dose is active and that the effect size (Cohen's d) rises with
+    dose (Spearman correlation ≥ 0.5). Ranks are the same for dose and log
+    dose. SC-21 warns if a treatment with an active dose is not rising.
+
+    **Reason:** an effect that grows with dose is evidence for a compound
+    effect. Both limits (3 doses, 0.5) are our own choices.
+
+    **Assumptions:** doses are numbers in one unit per treatment; dose 0 is
+    ignored. With 3 doses this is a weak test, not a dose-response fit. A
+    toxic top dose can break the trend. Fewer than 3 doses gives NOT TESTABLE.
     """)
     return
 
@@ -1113,15 +1132,10 @@ def _(
     )
     print("\n--- SC-22 ---")
     for _check in tvc_result["sc22_status"]["checks"]:
-        _status = (
-            "INFO"
-            if not _check.get("critical", True)
-            else "PASS"
-            if _check["pass"]
-            else "FAIL"
-        )
-        print(f"  [{_status}] {_check['description']}")
-    print(f"  Overall: {'PASS' if tvc_result['sc22_status']['sc22_pass'] else 'FAIL'}")
+        print(f"  [{_check['status']}] {_check['description']}")
+
+    print("\n--- Dose trend per treatment (SC-21) ---")
+    print(tvc_result["dose_trend"].to_string(index=False))
 
     _conditions = tvc_result["results"]
     if _conditions["mAP_vs_negcon"].count() > 1:
@@ -1159,7 +1173,7 @@ def _(CONFIG, mo, qc_result, tvc_result):
     _sc19_failures = int((~qc_result["sc19_status"]["sc19_pass"]).sum())
     _sc22_failures = sum(
         not _check["pass"] for _check in tvc_result["sc22_status"]["checks"]
-    )
+    )  # FAIL or NOT TESTABLE
     _pseudo = next(
         _check for _check in tvc_result["sc22_status"]["checks"]
         if _check["check"] == "pseudo_treatment"
@@ -1170,17 +1184,18 @@ def _(CONFIG, mo, qc_result, tvc_result):
                 f"""
                 ### Integrated control-performance review
 
-                SC-19 checks **within-plate consistency**; SC-22 checks
-                **activity relative to the negative-control wells**. The table
+                SC-22 (critical) checks **activity relative to the
+                negative-control wells**; SC-19 (secondary) checks **within-plate
+                consistency**. The table
                 lists the positive controls (one row per dose): a valid positive
                 control should be reproducible and active. Negative controls are
                 the reference and get no score; the pseudo-treatment tests them.
 
                 - Configured negative controls: {', '.join(f'`{v}`' for v in CONFIG.negcon_values) or 'none'}
                 - Configured positive controls: {', '.join(f'`{v}`' for v in CONFIG.poscon_values) or 'none'}
-                - Plates failing SC-19: **{_sc19_failures}**
+                - Plates not passing SC-19 (secondary): **{_sc19_failures}**
                 - {_pseudo['description']}
-                - Failed SC-22 control/activity checks: **{_sc22_failures}**
+                - SC-22 parts that failed or are not testable: **{_sc22_failures}**
 
                 If control evidence fails, treat the Go/No-Go result as an
                 experimental/QC problem to investigate before downstream
@@ -1280,17 +1295,25 @@ def _(mo):
     Aggregates all four applications into a single dashboard and a
     **GO / GO WITH CAUTION / NO-GO** verdict.
 
+    | Check | Critical? | PASS when |
+    |---|---|---|
+    | SC-18 | yes | one finite profile per well with complete metadata |
+    | SC-22 | **yes** | every positive control is active (q < 0.05) **and** the pseudo-treatment is not active |
+    | SC-20 | no | every active condition reproduces on other plates (q < 0.05) |
+    | SC-21 | no | every active treatment with 3+ doses rises with dose |
+    | SC-19 | no | negcon PR low and poscon PR high on every plate |
+    | PR-25% | no | enough treatments pass PR on every plate |
+    | TIME | no | information only |
+
+    Each check is **PASS**, **FAIL** (critical), **WARN** (non-critical),
+    **NOT TESTABLE** (the design gives no evidence; this is never a pass) or
+    **INFO**.
+
     | Decision | Criteria |
     |----------|----------|
-    | **GO** | All critical and non-critical checks pass |
-    | **GO WITH CAUTION** | All critical checks pass; some non-critical warnings |
-    | **NO-GO** | One or more critical checks fail |
-
-    **Critical:** SC-19 (control validation), PR-25% (PR fraction ≥
-    threshold per plate), SC-22 (positive control active, pseudo-treatment
-    not active).
-    **Non-critical:** SC-20 (batch effect), SC-21 (dose monotonicity),
-    TIME (informational).
+    | **GO** | All critical checks pass and no warning. Non-critical checks that were not testable are named in the rationale. |
+    | **GO WITH CAUTION** | All critical checks pass; at least one warning |
+    | **NO-GO** | A critical check fails **or is not testable** |
     """)
     return
 
@@ -1315,6 +1338,7 @@ def _(
             {
                 "check_id": "SC-18",
                 "name": "Profile integrity and replication readiness",
+                "status": sc18_status,
                 "n_pass": int(sc18_status == "PASS"),
                 "n_total": 1,
                 "pass": sc18_status == "PASS",
@@ -1337,7 +1361,7 @@ def _(
         print("This is an early plate-scope assessment; rerun in final mode after all planned plates are included.")
     print(f"Rationale: {dashboard['rationale']}\n")
     print("--- Checks ---")
-    print(dashboard["checks"][["check_id", "name", "n_pass", "n_total", "pass", "critical",
+    print(dashboard["checks"][["check_id", "name", "status", "n_pass", "n_total", "critical",
         "details"]].to_string(index=False))
     print("\n--- Metric Summary ---")
     for _k, _v in dashboard["metric_summary"].items():
@@ -1346,63 +1370,20 @@ def _(
 
 
 @app.cell
-def _(batch_result, dose_result, mo, pd, qc_result, sc18_status, tvc_result):
-    _sc19_pass = bool(qc_result["sc19_status"]["sc19_pass"].all())
-    if "message" in batch_result:
-        _sc20_status = "SKIP"
-        _sc20_evidence = batch_result["message"]
-    else:
-        _sc20_status = "PASS" if batch_result["sc20_status"]["sc20_pass"] else "WARN"
-        _sc20_evidence = (
-            f"{batch_result['sc20_status']['n_batch_affected']} treatment(s) with meaningful cross-plate PR loss"
-        )
-    if "message" in dose_result:
-        _sc21_status = "SKIP"
-        _sc21_evidence = dose_result["message"]
-    else:
-        _sc21_table = dose_result["sc21_status"]
-        _sc21_pass = bool(_sc21_table["sc21_pass"].all()) if "sc21_pass" in _sc21_table else True
-        _sc21_status = "PASS" if _sc21_pass else "WARN"
-        _sc21_evidence = f"{int(_sc21_table['sc21_pass'].sum())}/{len(_sc21_table)} multi-dose treatment(s) pass" if "sc21_pass" in _sc21_table else "No evaluable monotonicity result"
-
-    sanity_check_summary = pd.DataFrame(
-        [
-            {
-                "Check": "SC-18 — Profile integrity and replication readiness",
-                "Status": sc18_status,
-                "Evidence": "One finite profile per well with complete grouping metadata",
-                "How to act": "Blocking if FAIL; return to NB02",
-            },
-            {
-                "Check": "SC-19 — Per-plate control consistency",
-                "Status": "PASS" if _sc19_pass else "FAIL",
-                "Evidence": f"{int(qc_result['sc19_status']['sc19_pass'].sum())}/{len(qc_result['sc19_status'])} plate(s) pass",
-                "How to act": "Review missing or inconsistent control wells if FAIL",
-            },
-            {
-                "Check": "SC-20 — Cross-plate consistency",
-                "Status": _sc20_status,
-                "Evidence": _sc20_evidence,
-                "How to act": "SKIP is expected for one plate; inspect technical structure if WARN",
-            },
-            {
-                "Check": "SC-21 — Dose-response ordering",
-                "Status": _sc21_status,
-                "Evidence": _sc21_evidence,
-                "How to act": "Inspect non-monotonic dose series if WARN",
-            },
-            {
-                "Check": "SC-22 — Control activity and phenotype detectability",
-                "Status": "PASS" if tvc_result["sc22_status"]["sc22_pass"] else "FAIL",
-                "Evidence": "; ".join(
-                    _check["description"]
-                    for _check in tvc_result["sc22_status"]["checks"]
-                    if _check.get("critical", True)
-                ),
-                "How to act": "Review control identity/performance before downstream interpretation if FAIL",
-            },
-        ]
+def _(dashboard, mo):
+    _how_to_act = {
+        "SC-18": "Blocking if FAIL; return to NB02",
+        "SC-22": "Blocking; check control wells and platemap before any interpretation",
+        "SC-20": "If WARN, look for plate or position effects in the named conditions",
+        "SC-21": "If WARN, check cell counts and images of the named treatments",
+        "SC-19": "Secondary; look at control wells if WARN",
+        "PR-25%": "Secondary; read together with the activity results",
+        "TIME": "Information only",
+    }
+    sanity_check_summary = dashboard["checks"][["check_id", "name", "status", "details"]].rename(
+        columns={"check_id": "Check", "name": "Question", "status": "Status", "details": "Evidence"}
     )
+    sanity_check_summary["How to act"] = sanity_check_summary["Check"].map(_how_to_act)
     mo.vstack(
         [
             mo.md(
@@ -1410,10 +1391,10 @@ def _(batch_result, dose_result, mo, pd, qc_result, sc18_status, tvc_result):
                 ### Sanity-check interpretation summary
 
                 PASS supports the stated technical criterion; WARN requires
-                review but is not automatically blocking; FAIL invalidates a
-                critical QC criterion; SKIP means the analysis is not defined
-                for this design. None of these labels alone establishes a
-                mechanism of action.
+                review but is not blocking; FAIL invalidates a critical QC
+                criterion; NOT TESTABLE means the design gives no evidence
+                (blocking for a critical check). None of these labels alone
+                establishes a mechanism of action.
                 """
             ),
             sanity_check_summary,
@@ -1551,9 +1532,9 @@ def _(
                 ),
                 "app_c_dose_map.csv",
             )
-        _export(dose_result["sc21_status"], "app_c_sc21_status.csv")
     else:
         print(f"  skipped: {dose_result['message']}")
+    _export(tvc_result["dose_trend"], "app_c_sc21_status.csv")
 
     print("=== Application D outputs ===")
     _export(
@@ -1581,17 +1562,16 @@ def _(CONFIG, EXPERIMENT_ID, RESULTS_DIR, dashboard, mo, print):
         "\n## Metric Summary",
         f"- Plates: {dashboard['metric_summary']['n_plates']}",
         f"- Treatments: {dashboard['metric_summary']['n_treatments']}",
-        f"- Mean PR fraction: {dashboard['metric_summary']['mean_pr_fraction']:.1%}",
-        f"- Cross-plate PR: {dashboard['metric_summary']['cross_plate_pr']}",
+        f"- Mean PR fraction (secondary): {dashboard['metric_summary']['mean_pr_fraction']:.1%}",
+        f"- Cross-plate PR (descriptive): {dashboard['metric_summary']['cross_plate_pr']}",
         f"- Mean activity mAP (per treatment + dose): {dashboard['metric_summary']['mean_treatment_map']:.3f}",
         f"- Active conditions (treatment + dose, q < 0.05): {dashboard['metric_summary']['n_fdr_significant']}",
         f"- Positive-control activity mAP (best dose): {dashboard['metric_summary']['poscon_map']}",
         "\n## Check Details",
     ]
     for _, _row in dashboard["checks"].iterrows():
-        _status = "PASS" if _row["pass"] else "FAIL" if _row["critical"] else "WARN"
         _crit = "CRITICAL" if _row["critical"] else "non-critical"
-        _report_lines.append(f"- [{_status}] {_row['check_id']} ({_crit}): {_row['details']}")
+        _report_lines.append(f"- [{_row['status']}] {_row['check_id']} ({_crit}): {_row['details']}")
 
     _report_path = RESULTS_DIR / "quality_metrics_report.md"
     _report_text = "\n".join(_report_lines)
@@ -1772,8 +1752,9 @@ def _(mo):
 
     1. **Per-plate QC** — PC mAP: replicate consistency within each plate
     2. **Cross-plate batch** — PC mAP: replicate consistency across plates
-    3. **Dose-response** — PC mAP within each treatment–dose; SC-21 for ordering
-    4. **Treatment vs control** — activity mAP: phenotype detection vs negcon
+    3. **Dose-response** — PC mAP within each treatment–dose
+    4. **Treatment vs control** — activity mAP vs negcon (SC-22), across plates
+       (SC-20) and against dose (SC-21)
 
     MoA-based phenotypic-distinctiveness mAP is not computed in NB03. These
     applications are combined into the SC-18 → SC-22 **Go/No-Go decision**.

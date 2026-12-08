@@ -25,7 +25,7 @@ def _(mo):
     **Pipeline step:** 4 of 6
     **Position in pipeline:** NB03 (quality metrics, Go/No-Go) → **NB04 (phenotypic profiling)** → NB05 (phenotypic fingerprints)
 
-    NB03's Go/No-Go gate has already checked replicate signal. Here you will
+    NB03's Go/No-Go gate has already checked the controls. Here you will
     inspect PCA/UMAP structure, evaluate whether plate or cell count is a
     confounder, and compare modelling spaces before selecting the result used
     downstream.
@@ -3080,7 +3080,7 @@ def _(mo):
     mo.md(r"""
     ### 8b.5 — Connection to `copairs` (NB03)
 
-    NB03's Go/No-Go dashboard already scores replicate reproducibility
+    NB03 already scores replicate reproducibility
     properly (mAP via `copairs`, cosine-based). This is a cheap
     cross-check, not a replacement: if a treatment's mAP is high but its
     median intra-treatment Pearson similarity here is low (or vice versa),
