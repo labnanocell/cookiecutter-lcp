@@ -20,7 +20,7 @@ NB00 → NB01 → NB02 → NB03 → NB04 → NB05 → NB06
                   Go/No-Go gate
 
 Optional cell-count review:
-NB04 → extras/cell_count_confounder_qc.py → NB03 → NB04 → NB05 → NB06
+NB04 → extras/cell_count_confounder_qc.py   (diagnosis; saves a copy for comparison)
 ```
 
 NB03 has protocol-defined, objective pass/fail criteria and is safe to run
@@ -54,10 +54,9 @@ the general NB00–NB06 sequence:
   thresholds. NB01 applies the exclusion lists of both.
 - `extras/cell_count_confounder_qc.py` is opened only when NB04 flags a
   plausible cell-count association. It diagnoses global and within-control
-  associations and requires an explicit reviewed decision before producing an
-  immutable derived checkpoint. If activated, restart at NB03; NB03–NB06 then
-  resolve the same per-well/single-cell checkpoint through
-  `profiles/{EXPERIMENT_ID}/active_profile_checkpoint.json`.
+  associations and requires an explicit reviewed decision before saving a
+  corrected copy under `profiles/{EXPERIMENT_ID}/cell_count_qc/`. The other
+  notebooks do not read that copy; they use the NB02 profile.
 - `extras/recovery_axis_analysis.py`
 computes a geometric "recovery axis" between two named reference states
 (e.g. a dormancy baseline and a proliferative/recovered state). It is **not**
