@@ -641,6 +641,8 @@ def _(mo):
 def _(CONFIG, FEATURE_SCALING, df_loaded, feat_cols, np, print):
     from sklearn.preprocessing import StandardScaler
 
+    from hca_pipeline.metrics_qc import condition_labels
+
     df = df_loaded.dropna(subset=feat_cols).reset_index(drop=True)
 
     # "_dose_label" is the Treatment x Concentration composite class used
@@ -649,11 +651,7 @@ def _(CONFIG, FEATURE_SCALING, df_loaded, feat_cols, np, print):
     # just a string key, not a marimo cross-cell variable, so the leading
     # underscore is harmless here.
     if CONFIG.has_dose_axis and CONFIG.concentration_col:
-        df["_dose_label"] = (
-            df[CONFIG.treatment_col].astype(str)
-            + " | "
-            + df[CONFIG.concentration_col].map(lambda v: f"{float(v):g}")
-        )
+        df["_dose_label"] = condition_labels(df, CONFIG.treatment_col, CONFIG.concentration_col)
     else:
         df["_dose_label"] = df[CONFIG.treatment_col].astype(str)
 

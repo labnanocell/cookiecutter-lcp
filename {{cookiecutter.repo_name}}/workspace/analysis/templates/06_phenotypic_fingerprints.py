@@ -256,7 +256,7 @@ def _(loaded_config, mo):
     ]
 
     channels_input = mo.ui.multiselect(
-        options=["GFP", "PI", "Hoechst", "DAPI", "Brightfield"],
+        options=list(dict.fromkeys(["GFP", "PI", "Hoechst", "DAPI", "Brightfield", *loaded_config.channels])),
         value=loaded_config.channels or ["GFP", "PI"],
         label="Imaging channels used (drives the taxonomy's channel axis)",
     )

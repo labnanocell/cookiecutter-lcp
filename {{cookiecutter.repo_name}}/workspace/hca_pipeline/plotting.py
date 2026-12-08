@@ -75,7 +75,15 @@ def scatter_panel(
     continuous: bool = False,
     cmap: str = "viridis",
 ) -> None:
-    """Scatter ``x``/``y`` on ``ax``, colored by categorical or continuous labels."""
+    """Scatter ``x``/``y`` on ``ax``, colored by categorical or continuous labels.
+
+    ``continuous=True`` with text values, such as a dose of ``"10 uM"``, colors
+    each value as a category.
+    """
+    if continuous:
+        values = pd.Series(list(labels), dtype=object)
+        if pd.to_numeric(values, errors="coerce").isna().sum() > values.isna().sum():
+            continuous, labels = False, [str(v) for v in values]
     if continuous:
         sc = ax.scatter(
             x, y, c=labels, cmap=cmap, s=60, alpha=0.85, edgecolors="k", linewidths=0.4
