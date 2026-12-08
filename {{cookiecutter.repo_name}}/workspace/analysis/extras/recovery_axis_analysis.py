@@ -200,6 +200,13 @@ def _(mo):
 
     Pick the experiment folder. Defaults are pre-filled from a previously
     saved `experiment_config.json` when one exists.
+
+    **Overwrite existing outputs** is off by default. Then a rerun keeps a result
+    table that has the same content. If the new table is different, the notebook
+    stops with an error that names the file. Turn the setting on to replace old
+    results. A figure that changes does not stop the notebook: the new figure is saved
+    and the earlier one is moved to a `previous/` folder. The provenance file is kept
+    without any comparison.
     """)
     return
 
@@ -337,7 +344,9 @@ def _(
 
 
 @app.cell
-def _(EXPERIMENT_ID, REPO_ROOT, print):
+def _(CONFIG, EXPERIMENT_ID, REPO_ROOT, print):
+    from hca_pipeline.checkpoints import active_profile_path, single_cell_ready_path
+
     WORKSPACE_DIR = REPO_ROOT / "workspace"
     ANALYSIS_DIR = WORKSPACE_DIR / "analysis" / EXPERIMENT_ID
     PROFILES_DIR = WORKSPACE_DIR / "profiles" / EXPERIMENT_ID
@@ -349,14 +358,8 @@ def _(EXPERIMENT_ID, REPO_ROOT, print):
     RESULTS_DIR = ANALYSIS_DIR / "results" / "recovery_axis"
     FIGS_DIR = ANALYSIS_DIR / "figures" / "recovery_axis"
 
-    INPUT_PARQUET = PROFILES_OUT_DIR / "single_cell_ready.parquet"
-    _legacy_input = PROFILES_OUT_DIR / "cache" / "single_cell_ready.parquet"
-    if not INPUT_PARQUET.exists() and _legacy_input.exists():
-        INPUT_PARQUET = _legacy_input
-        print(
-            "  ℹ Using the legacy NB02 cache location for compatibility. "
-            "Rerun NB02 once to promote this file to a declared output."
-        )
+    # Stops here, with the reason, if NB02 has not been rerun since its input changed.
+    INPUT_PARQUET = active_profile_path(single_cell_ready_path(CONFIG, WORKSPACE_DIR))
 
     for _directory in (RESULTS_DIR, FIGS_DIR):
         _directory.mkdir(parents=True, exist_ok=True)
@@ -1295,10 +1298,19 @@ def _(CONC_COL, PLATE_COL, TREATMENT_COL, pd, print, smf, well_recovery_df):
     if CONC_COL and CONC_COL in model_df.columns:
         model_df[CONC_COL] = pd.to_numeric(model_df[CONC_COL], errors="coerce")
 
+    # One well gives no variance, so its robust (HC3) standard error is undefined.
+    _wells = model_df[TREATMENT_COL].value_counts()
+    _single = _wells[_wells < 2].index
+    if len(_single):
+        print(f"ℹ Left out of the model (one well only): {', '.join(sorted(map(str, _single)))}")
+        model_df = model_df[~model_df[TREATMENT_COL].isin(_single)]
+
     _plate_term = f" + C({PLATE_COL})" if model_df[PLATE_COL].nunique() > 1 else ""
     recovery_model_formula = f"recovery_median ~ C({TREATMENT_COL}){_plate_term}"
-    recovery_model = smf.ols(formula=recovery_model_formula, data=model_df).fit(cov_type="HC3")
-    print(recovery_model.summary())
+    if model_df[TREATMENT_COL].nunique() < 2:
+        print("ℹ Model skipped: fewer than two treatments have two or more wells.")
+    else:
+        print(smf.ols(formula=recovery_model_formula, data=model_df).fit(cov_type="HC3").summary())
     return
 
 

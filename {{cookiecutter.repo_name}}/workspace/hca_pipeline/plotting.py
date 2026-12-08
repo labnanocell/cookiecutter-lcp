@@ -17,22 +17,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from .io import save_figure_protected
 
-def save_figure_protected(
-    figure: plt.Figure,
-    path: Path,
-    *,
-    overwrite: bool,
-    **savefig_kwargs,
-) -> str:
-    """Save a figure while honoring the pipeline overwrite policy."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and not overwrite:
-        return "preserved"
-    status = "replaced" if path.exists() else "created"
-    figure.savefig(path, **savefig_kwargs)
-    return status
 
 # ---------------------------------------------------------------------------
 # Generic scatter panel (e.g. PCA/UMAP embeddings colored by metadata)
@@ -75,7 +61,15 @@ def scatter_panel(
     continuous: bool = False,
     cmap: str = "viridis",
 ) -> None:
-    """Scatter ``x``/``y`` on ``ax``, colored by categorical or continuous labels."""
+    """Scatter ``x``/``y`` on ``ax``, colored by categorical or continuous labels.
+
+    ``continuous=True`` with text values, such as a dose of ``"10 uM"``, colors
+    each value as a category.
+    """
+    if continuous:
+        values = pd.Series(list(labels), dtype=object)
+        if pd.to_numeric(values, errors="coerce").isna().sum() > values.isna().sum():
+            continuous, labels = False, [str(v) for v in values]
     if continuous:
         sc = ax.scatter(
             x, y, c=labels, cmap=cmap, s=60, alpha=0.85, edgecolors="k", linewidths=0.4
@@ -124,15 +118,6 @@ def plot_fingerprint_heatmap(
     if matrix.empty:
         return None
     output_path = Path(output_path)
-    if output_path.exists() and not overwrite:
-        image = plt.imread(output_path)
-        fig, ax = plt.subplots(figsize=(max(9, image.shape[1] / 180), max(4.5, image.shape[0] / 180)))
-        ax.imshow(image)
-        ax.axis("off")
-        fig.tight_layout(pad=0)
-        plt.close(fig)
-        return fig
-
     n_rows, n_columns = matrix.shape
 
     figure_width = max(9, 0.65 * n_columns + 4)
@@ -169,9 +154,8 @@ def plot_fingerprint_heatmap(
     colorbar = fig.colorbar(image, ax=ax, fraction=0.035, pad=0.03)
     colorbar.set_label(colorbar_label)
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
-    fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
+    save_figure_protected(fig, output_path, overwrite=overwrite, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
     return fig
 
@@ -291,15 +275,6 @@ def plot_condition_radar_grid(
     if matrix.empty:
         return None
     output_path = Path(output_path)
-    if output_path.exists() and not overwrite:
-        image = plt.imread(output_path)
-        fig, ax = plt.subplots(figsize=(max(8, image.shape[1] / 180), max(5, image.shape[0] / 180)))
-        ax.imshow(image)
-        ax.axis("off")
-        fig.tight_layout(pad=0)
-        plt.close(fig)
-        return fig
-
     categories = matrix.index.tolist()
     conditions = matrix.columns.tolist()
 
@@ -330,9 +305,8 @@ def plot_condition_radar_grid(
 
     fig.suptitle(title, fontsize=15, y=1.01)
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
-    fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
+    save_figure_protected(fig, output_path, overwrite=overwrite, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
     return fig
 
@@ -363,15 +337,6 @@ def plot_dose_overlay_radars(
     if matrix.empty:
         return None
     output_path = Path(output_path)
-    if output_path.exists() and not overwrite:
-        image = plt.imread(output_path)
-        fig, ax = plt.subplots(figsize=(max(8, image.shape[1] / 180), max(5, image.shape[0] / 180)))
-        ax.imshow(image)
-        ax.axis("off")
-        fig.tight_layout(pad=0)
-        plt.close(fig)
-        return fig
-
     categories = matrix.index.tolist()
 
     treatment_conditions = condition_table.loc[
@@ -426,8 +391,7 @@ def plot_dose_overlay_radars(
 
     fig.suptitle(title, fontsize=15, y=1.01)
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
-    fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
+    save_figure_protected(fig, output_path, overwrite=overwrite, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
     return fig

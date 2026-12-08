@@ -20,7 +20,7 @@ NB00 → NB01 → NB02 → NB03 → NB04 → NB05 → NB06
                   Go/No-Go gate
 
 Optional cell-count review:
-NB04 → extras/cell_count_confounder_qc.py → NB03 → NB04 → NB05 → NB06
+NB04 → extras/cell_count_confounder_qc.py → NB03 → NB05 → NB06 → NB07
 ```
 
 NB03 has protocol-defined, objective pass/fail criteria and is safe to run
@@ -37,10 +37,10 @@ of those notebooks as a substitute for actually reviewing them.
 | 1 | `01_data_qc.py` | `outputs/parquet/*.parquet` (from `00_convert_to_parquet.py`); optional raw images | `results/data_qc/excluded_sites.csv`, `excluded_cells.parquet`, `site_qc.csv`, `cell_qc.parquet`, DNA-content tables, `figures/data_qc/*.pdf`, `*.png` | Flags only: image QC (blur, saturation per site and channel), single-cell QC with coSMicQC, DNA-content (G1/G2) check; montages and cell crops for review — see [Data QC (NB00)](#data-qc-nb00) |
 | 1 of 6 | `01_samples_retrieval.py` | NB00 Parquet files in `outputs/parquet/` (fallback for legacy experiments: SQLite or single-cell CSV in `backend/`); optional NB00 `site_qc.csv` and `cell_qc.parquet` (and the image-quality extra's `excluded_sites.csv`) | `single_cell_profiles_qc.parquet` (+ `Metadata_image_qc`, `Metadata_profile_qc`) | Read/consolidate all discovered plates, label every cell pass/fail from NB00 (and the image-quality extra) and remove the failing cells (checkboxes), select the analysis plate scope, check required-reference coverage, structural sanity checks (SC-01→SC-05) |
 | 2 of 6 | `02_aggregate_normalize_featureselect.py` | `single_cell_profiles_qc.parquet` | `per_well_features_selected.parquet` | Filter to NB01's selected plate scope, annotate with platemap, aggregate to well-level, mad_robustize normalization, feature selection (SC-06→SC-10) |
-| 3 of 6 | `03_quality_metrics.py` | `per_well_features_selected.parquet` | `results/quality_metrics/*.csv`, `figures/quality_metrics/*.png` | Percent Replicating, mAP, batch assessment, dose-response, Go/No-Go decision (SC-18→SC-22) — runs **before** biological interpretation, so profiling/fingerprints/single-cell analysis only happen on data that already cleared the replicate-signal bar |
-| 4 of 6 | `04_phenotypic_profiling.py` | `per_well_features_selected.parquet` | LDA/PCA/UMAP figures, models, CSVs | PCA, UMAP, LDA with leave-one-plate-out CV, Cohen's d, KMeans clustering, uncorrected-vs-Harmony comparison (SC-11→SC-13) |
-| 5 of 6 | `05_phenotypic_fingerprints.py` | `per_well_features_selected.parquet` | `results/phenotypic_fingerprints/*`, `figures/phenotypic_fingerprints/*` | Feature taxonomy, per-condition Cohen's d fingerprints, heatmaps/radar plots — dose-optional |
-| 6 of 6 | `06_single_cell_analysis.py` | `single_cell_ready.parquet` (NB02 cache) | SHAP CSVs, classification report, single-cell figures | Single-cell PCA/UMAP, HDBSCAN + KMeans clustering, LightGBM + SHAP, Mahalanobis distance (SC-14→SC-17) |
+| 3 of 6 | `03_quality_metrics.py` | `per_well_features_selected.parquet` | `results/quality_metrics/*.csv`, `activity.parquet`, `go_nogo.json`, `figures/quality_metrics/*.png` | Activity mAP vs controls, cross-plate replicate mAP, dose trend, Percent Replicating (secondary), Go/No-Go decision (SC-18→SC-22) — runs **before** biological interpretation, so profiling/fingerprints/single-cell analysis only happen on data whose controls already passed |
+| 4 of 6 | `04_phenotypic_profiling.py` | `per_well_features_selected.parquet`, NB03 [activity files](#activity-gate) | LDA/PCA/UMAP figures, models, CSVs, `results/activity_gate_nb05.csv` | PCA, UMAP, LDA with leave-one-plate-out CV, Cohen's d, KMeans clustering, uncorrected-vs-Harmony comparison (SC-11→SC-13) |
+| 5 of 6 | `05_phenotypic_fingerprints.py` | `per_well_features_selected.parquet`, NB03 [activity files](#activity-gate) | `results/phenotypic_fingerprints/*` (with `tables/activity_gate_nb06.csv`), `figures/phenotypic_fingerprints/*` | Feature taxonomy, per-condition Cohen's d fingerprints, heatmaps/radar plots — dose-optional |
+| 6 of 6 | `06_single_cell_analysis.py` | `single_cell_ready.parquet` (NB02 cache), NB03 [activity files](#activity-gate) | SHAP CSVs, classification report, single-cell figures, `results/activity_gate_nb07.csv` | Single-cell PCA/UMAP, HDBSCAN + KMeans clustering, LightGBM + SHAP, Mahalanobis distance (SC-14→SC-17) |
 
 ### Project-specific extras
 
@@ -54,10 +54,12 @@ the general NB00–NB06 sequence:
   thresholds. NB01 applies the exclusion lists of both.
 - `extras/cell_count_confounder_qc.py` is opened only when NB04 flags a
   plausible cell-count association. It diagnoses global and within-control
-  associations and requires an explicit reviewed decision before producing an
-  immutable derived checkpoint. If activated, restart at NB03; NB03–NB06 then
-  resolve the same per-well/single-cell checkpoint through
-  `profiles/{EXPERIMENT_ID}/active_profile_checkpoint.json`.
+  associations and requires an explicit reviewed decision before saving a
+  corrected copy under `profiles/{EXPERIMENT_ID}/cell_count_qc/` and activating
+  it in `profiles/{EXPERIMENT_ID}/active_profile_checkpoint.json`. NB03, NB05,
+  NB06, NB07 and the recovery notebook then read the copy. Run NB03 again after
+  a decision. **Keep** goes back to the NB02 profile, and a later NB02 run makes
+  the copy out of date, so the notebooks stop until a new decision is applied.
 - `extras/recovery_axis_analysis.py`
 computes a geometric "recovery axis" between two named reference states
 (e.g. a dormancy baseline and a proliferative/recovered state). It is **not**
@@ -74,19 +76,78 @@ Go/No-Go decision based on:
 
 | Check | ID | Critical? | Pass condition |
 |-------|----|-----------|----------------|
-| Control validation | SC-19 | Yes | Negcon PR ≤ 0.10 AND poscon PR > 0.50 |
-| PR fraction | PR-25% | Yes | ≥ 25% of treatments pass PR per plate |
-| Batch effect | SC-20 | No | < 30% PR drop cross-plate (meaningful only) |
-| Dose-response | SC-21 | No | Monotonic dose-response for multi-dose treatments (skipped if no dose axis) |
-| Phenotype detectability | SC-22 | Yes | Poscon mAP > 0.5, all treatments show phenotype |
+| Profile integrity | SC-18 | Yes | One finite profile per well with complete metadata |
+| Phenotype detectability | SC-22 | Yes | Every positive control is active at one or more doses AND the pseudo-treatment is not active |
+| Cross-plate reproducibility | SC-20 | No | Every active condition on 2+ plates has cross-plate replicate mAP with q < 0.05 |
+| Dose trend | SC-21 | No | Every treatment with 3+ doses and an active dose: highest dose active AND Spearman correlation of effect size with dose ≥ 0.5 |
+| Control Percent Replicating | SC-19 | No | Per plate: negcon PR ≤ 0.10 AND poscon PR > 0.50 |
+| PR fraction | PR-25% | No | Per plate: ≥ 25% of treatments pass PR |
 
-**NB06 reads NB03's Go/No-Go report** and warns if the experiment received NO-GO.
+The limits of SC-20, SC-21, SC-19 and PR-25% are our own choices; q < 0.05 follows the copairs recipe.
+Percent Replicating (PR) is secondary because Live Cell Painting designs often have 3–4 replicates per plate.
+
+A check is PASS, FAIL (critical), WARN (non-critical) or NOT TESTABLE. NOT TESTABLE means the design gives
+no evidence (no positive control, one plate, fewer than 3 doses); it is never counted as a pass.
+
+| Decision | When |
+|----------|------|
+| NO-GO | A critical check fails or is not testable |
+| GO WITH CAUTION | Critical checks pass; at least one warning |
+| GO | Critical checks pass; no warning (not-testable non-critical checks are named in the rationale) |
+
+**Activity (NB03, Application D).** A *condition* is one treatment at one dose (the treatment alone if
+there is no dose). Its replicate wells are ranked against the negative-control wells only (copairs
+phenotypic-activity mAP); it is *active* when the FDR-corrected p-value is below 0.05. A condition with
+one well cannot be tested. The *pseudo-treatment* is a seeded random half of the negative-control wells
+of each plate, tested against the other half. It should not be active. A pass is weak evidence: with 6 or
+more control wells a random half is very rarely called active (with 4, in about 1 run in 5, by chance).
+
+## Activity gate
+
+**What.** `03_quality_metrics.py` writes two files to `results/quality_metrics/`:
+
+| File | Holds |
+|---|---|
+| `activity.parquet` | One row per condition: `condition`, `treatment`, `dose`, `n_wells`, `n_plates`, `mAP`, `q_value`, `active` |
+| `go_nogo.json` | The decision, rationale and failed checks, the columns that define a condition, and the SHA-256 of the NB02 profile that NB03 read |
+
+`05_phenotypic_profiling.py`, `06_phenotypic_fingerprints.py` and `07_single_cell_analysis.py` read both
+(`hca_pipeline/activity.py`), show the decision, and by default analyse the **active** conditions only.
+Negative-control wells are always kept as the reference. Technical QC (Sections 1–5 of `05_`, SC-14 to
+SC-16 of `07_`) still uses all wells or cells.
+
+**Reason.** The shape of a profile that is not different from the controls is mostly noise, so comparing,
+classifying or clustering it can mislead.
+
+**Assumptions and limits.**
+
+- Filtering to active conditions is a **selection step**. Later statistics on the kept conditions (LDA or
+  classifier accuracy, silhouette, clustering, effect sizes) are not independent of it.
+- A condition is one treatment at one dose. Time points and cell types are pooled in it.
+- Activity is tested on well profiles. A response in a small group of cells can be missed.
+
+Each of the three notebooks has a switch, **Include all conditions**, prints how many conditions were
+included and left out, and lists the others with a status:
+
+| Status | Meaning |
+|---|---|
+| inactive | Tested; q ≥ 0.05 |
+| not testable | Fewer than two wells, so there is no mAP. This is not evidence of no effect |
+| not in NB03 results | The condition is in this table but NB03 did not test it |
+| unknown | The gate is off (next paragraph) |
+
+If the NB03 files are missing, cannot be read, or were made from another NB02 profile (NB02 ran again but
+NB03 did not), the gate is **off**: every condition is analysed, a warning is shown and the decision is
+reported as unknown. If no condition is active, the notebook says so and stops before the analysis sections.
+
+The gate changes the results of these notebooks. After you rerun NB03 or use the switch, turn on
+**Overwrite existing outputs** (see [Overwriting outputs](#overwriting-outputs)).
 
 ## Quality Metrics Reference
 
 | Metric | Question | Range | Good signal | Reference |
 |--------|----------|-------|-------------|-----------|
-| PR (Percent Replicating) | What fraction of treatments replicate above null? | 0–1 | > 0.25 | Caicedo et al. 2020 [doi:10.1038/s41592-020-0851-3] |
+| PR (Percent Replicating, secondary) | What fraction of treatments replicate above null? | 0–1 | > 0.25 | Caicedo et al. 2020 [doi:10.1038/s41592-020-0851-3] |
 | PM (Percent Matching) | What fraction of profiles match same treatment? | 0–1 | > 0.50 | Caicedo et al. 2020 |
 | mAP (Mean Average Precision) | How well can we retrieve replicates from ranking? | 0–1 | > 0.50, FDR-significant | Kalinin et al. 2025 [doi:10.1038/s41467-025-60306-2] |
 
@@ -186,7 +247,7 @@ drawing code is in `hca_pipeline/data_qc_figures.py`; the style and export helpe
 (no title; the caption carries the finding) and `<name>_explained.png` with a plain-language headline and
 how-to-read line, as shown in the notebook. Compared images share one brightness scale, pixels at the
 detector ceiling are magenta, and scale bars appear when the pixel size is set under Advanced settings.
-Existing figure files are kept unless **Overwrite existing outputs** is on.
+A figure that changes never destroys the earlier file (see [Overwriting outputs](#overwriting-outputs)).
 
 **QC labels on every cell.** NB01 adds two columns to `single_cell_profiles_qc.parquet`
 (and the CSV copy). Both are `pass`, `fail` or `not assessed` (that QC was not run):
@@ -238,6 +299,72 @@ cell), not a `.ipynb`. This matters for how you work with them:
   convention loop/scratch variables should use). If a name needs to be read
   by a *different* cell, it must not start with `_`, or `marimo check --fix`
   will silently drop it from that cell's exports.
+
+### Overwriting outputs
+
+**Overwrite existing outputs** is a checkbox in the notebooks (saved as
+`overwrite_existing_outputs` in `experiment_config.json`, off by default). For the
+result tables and saved models written by the `io.py` writers:
+
+| Setting | What a rerun does to an existing table or saved model |
+|---|---|
+| on | always writes the new file |
+| off, same content | keeps the file and reports `unchanged` |
+| off, different content | keeps the file and stops with an error that names it |
+
+"Same content" means, for tables, the same columns, column order, types and values, in the
+same row order; for PNG figures the same pixels; for other files the same bytes. The small summary tables (`write_summary_table_protected`) also treat very small
+float differences (`np.allclose` defaults) as the same. After you change a setting or the
+input data, turn the checkbox on, or move the old results first. With the checkbox off,
+the check writes a temporary copy next to the file, so it needs free disk space.
+
+Figures do not stop a notebook, so you can change a plot setting and run again. With the
+checkbox off, a figure that differs is saved and the earlier file is moved to a `previous/`
+folder next to it, with the time in its name. Delete that folder when you do not need it.
+If a table next to a new figure then stops the notebook, the table is still the old one.
+
+The rule does not cover every file. Provenance files are kept without any comparison, so
+they can be older than the results. Some figures are always written again. NB00 keeps an existing converted Parquet file. NB02 has its own rule for
+its checkpoints (below).
+
+### NB02 checkpoints
+
+NB02 saves the result of each expensive step and, next to it, a `<name>.settings.json`
+file with the settings and the file hashes (SHA-256) that produced it. With **Reuse
+on-disk checkpoints** on, a checkpoint is reused only when these are unchanged.
+Otherwise NB02 computes the step again and prints the reason.
+
+| Checkpoint | Computed again when one of these changes |
+|---|---|
+| `single_cell_annotated` | the input file, the included plates, the plate column, a platemap layout |
+| `single_cell_ready` | all of the above, and the manual well exclusions |
+| `per_well_aggregated` | all of the above, and the well, control-type, treatment, dose or time column |
+| `per_well_normalized` | all of the above, and the negative-control values, the normalization control, and the missing-value, MAD and magnitude thresholds |
+| `per_well_features_selected` | all of the above, and the feature-selection operations |
+
+NB02 saves the normalization control, the manual well exclusions and its thresholds in
+`experiment_config.json` and fills them in again in the next session, so an excluded well
+stays excluded until you delete its line.
+
+NB07 and `recovery_axis_analysis.py` check `single_cell_ready.parquet` against its settings
+file. They stop and name the change if NB02 has to be run again.
+
+- A missing or unreadable settings file, or a checkpoint whose size changed after it was
+  written, also means: compute again. A run that stops while it writes a file leaves no
+  settings file for it.
+- QC options of earlier notebooks act through the input file: if they change it, every
+  checkpoint is computed again.
+- NB02 does **not save the well exclusions, the normalization control or the
+  thresholds** between sessions. Enter them again in a new session. Otherwise NB02
+  computes the checkpoints with the default values, so excluded wells come back.
+- Changes to the pipeline code or to library versions are not detected. After an update,
+  turn **Reuse on-disk checkpoints** off for one run.
+- `per_well_features_selected.parquet` is also a result table: when the new content
+  differs, it is replaced only as the overwrite rule above allows (or when its set of
+  plates changes). The other checkpoints, including `single_cell_ready.parquet`, are
+  replaced without asking. If NB02 stops on a protected table, they are already new while
+  the final profile and summary tables are still old. Turn the checkbox on and run NB02
+  again before you run later notebooks.
 
 ### Saving an HTML + PDF analysis record
 
@@ -345,8 +472,7 @@ and `analysis_mode` to the experiment config. An empty `included_plates` list
 remains backward-compatible and means “use every discovered plate.” NB01's
 single-cell parquet deliberately retains every plate, preserving the raw
 analytical asset; NB02 applies the scope before annotation and aggregation,
-and invalidates an existing checkpoint whenever its plate set differs from
-the selection. This makes it possible to inspect one or two early plates—or
+and computes its checkpoints again when the selection changes. This makes it possible to inspect one or two early plates—or
 temporarily exclude a plate with a missing control—without deleting data.
 
 Use `analysis_mode: "preliminary"` for incomplete acquisitions. NB03 still
@@ -374,13 +500,15 @@ file) imported by every notebook:
 | Module | What it holds |
 |--------|---------------|
 | `config.py` | `ExperimentConfig`, plate-format table, `validate_configuration`, `find_column` |
-| `io.py` | Repo-root discovery, protected (never-silently-overwrite) parquet/CSV/table writers, checkpoint resume helpers |
-| `metadata.py` | Core metadata normalization, platemap reading/annotation |
+| `io.py` | Repo-root discovery, protected parquet/CSV/table writers (see *Overwriting outputs*), checkpoint resume helpers |
+| `checkpoints.py` | Which settings and inputs make an NB02 checkpoint stale (see *NB02 checkpoints*) |
+| `metadata.py` | Core metadata normalization, platemap reading/annotation, manual well exclusions |
 | `feature_select.py` | Feature-column detection, pycytominer `feature_select` wrapper |
 | `normalize.py` | Missingness filtering/imputation, per-plate `mad_robustize` normalization |
 | `taxonomy.py` | Canonical CellProfiler feature-family/compartment/channel/biological-signature classifier (channels/prefixes are parameters, not hardcoded) |
 | `stats.py` | Cohen's d, PERMANOVA/PERMDISP, fingerprint-matrix aggregation |
 | `metrics_qc.py` | From-scratch and `copairs`-based PR/PM/mAP, the Go/No-Go dashboard |
+| `activity.py` | The [activity gate](#activity-gate): files written by NB03 and read by NB05–NB07 |
 | `modelling.py` | Reusable PCA/UMAP/LDA/KMeans "run one modelling space" runner, balanced sampling |
 | `single_cell.py` | Mahalanobis within-well outlier QC, single-cell feature curation, HDBSCAN helpers, LightGBM+SHAP classifier |
 | `plotting.py` | Generic heatmap/radar/scatter plotting helpers |
@@ -470,7 +598,7 @@ recur across different students' submissions in different amounts; run
 │   │   │   ├── data_qc/               # NB00 (exclusion lists read by NB01)
 │   │   │   ├── image_quality/         # optional image-quality extra
 │   │   │   ├── cv_summary.csv         # NB02
-│   │   │   ├── quality_metrics/       # NB03
+│   │   │   ├── quality_metrics/       # NB03 (with activity.parquet, go_nogo.json)
 │   │   │   ├── lda_*.csv              # NB04
 │   │   │   ├── phenotypic_fingerprints/ # NB05
 │   │   │   └── recovery_axis/         # optional recovery-axis extra
@@ -489,7 +617,7 @@ recur across different students' submissions in different amounts; run
 │   │   ├── outputs/
 │   │   │   ├── per_well_features_selected.parquet  # NB02 → NB03/NB04/NB05
 │   │   │   ├── single_cell_ready.parquet            # NB02 → NB06/recovery-axis extra
-│   │   │   └── cache/                 # NB02's internal per-stage checkpoints
+│   │   │   └── cache/                 # NB02's internal per-stage checkpoints (+ .settings.json)
 │   └── models/{EXPERIMENT_ID}/outputs/ # NB04 models (.pkl)
 ```
 

@@ -275,6 +275,15 @@ class ExperimentConfig:
     treatment_display_aliases: dict[str, str] = field(default_factory=dict)
     analysis_mode: str = "final"
 
+    # NB02 settings, saved so that a new session repeats the last choices.
+    norm_control: Optional[str] = None  # None: the first negative-control value
+    exclude_wells: list[str] = field(default_factory=list)  # "Plate:Well" lines
+    max_missing_fraction: float = 0.20
+    mad_epsilon: float = 1e-3
+    max_normalized_magnitude: float = 100.0
+    cv_warn_threshold: float = 1.5
+    corr_warn_threshold: float = 0.20
+
     @staticmethod
     def config_path(repo_root: Path, experiment_id: str) -> Path:
         return repo_root / "workspace" / "metadata" / experiment_id / "experiment_config.json"

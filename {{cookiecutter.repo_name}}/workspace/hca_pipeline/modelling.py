@@ -34,6 +34,8 @@ Design decisions relative to the source notebook
   single-group ``LeaveOneGroupOut`` split trains and tests on disjoint empty
   folds and produces meaningless — but not obviously invalid-looking —
   metrics).
+- A held-out plate is scored only on classes that the other plates contain.
+  A condition on one plate is counted in ``n_wells_not_scored``.
 - Matplotlib plotting (UMAP/LDA scatter panels) is intentionally **not**
   ported into this module. Those figures are presentation-only and belong in
   the sibling ``plotting.py``; this module returns all coordinates, models,
@@ -63,6 +65,8 @@ from sklearn.metrics import (
     silhouette_score,
 )
 from sklearn.model_selection import LeaveOneGroupOut
+
+from .metrics_qc import condition_labels
 
 try:
     from umap import UMAP
@@ -265,6 +269,47 @@ def _qc_record(
 # Core modelling-space routine
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _leave_one_plate_out(
+    X: np.ndarray, y: np.ndarray, groups: np.ndarray, classes: Sequence[str],
+) -> tuple[pd.DataFrame | dict, pd.DataFrame | None]:
+    """Leave-one-plate-out LDA scores and the summed confusion matrix.
+
+    A well is scored only if the other plates contain its class: a class found
+    on one plate only cannot be predicted, so it is counted in
+    ``n_wells_not_scored`` instead of as an error.
+    """
+    n_groups = len(np.unique(groups))
+    if n_groups < 2:
+        return {"message": "Leave-one-plate-out CV skipped: only 1 plate group present",
+                "n_groups": n_groups}, None
+
+    records = []
+    confusion = np.zeros((len(classes), len(classes)), dtype=int)
+    for fold, (train, test) in enumerate(LeaveOneGroupOut().split(X, y, groups), start=1):
+        known = np.unique(y[train])
+        scored = test[np.isin(y[test], known)]
+        record = {
+            "fold": fold, "held_out_plate": groups[test[0]], "accuracy": np.nan,
+            "balanced_accuracy": np.nan, "macro_f1": np.nan,
+            "n_wells_scored": 0, "n_wells_not_scored": len(test),
+        }
+        if len(known) >= 2 and len(train) > len(known) and len(scored):
+            prediction = LinearDiscriminantAnalysis(solver="svd").fit(X[train], y[train]).predict(X[scored])
+            record.update(
+                accuracy=accuracy_score(y[scored], prediction),
+                balanced_accuracy=balanced_accuracy_score(y[scored], prediction),
+                macro_f1=f1_score(y[scored], prediction, average="macro", zero_division=0),
+                n_wells_scored=len(scored), n_wells_not_scored=len(test) - len(scored),
+            )
+            confusion += confusion_matrix(y[scored], prediction, labels=classes)
+        records.append(record)
+
+    if not any(record["n_wells_scored"] for record in records):
+        return {"message": "Leave-one-plate-out CV skipped: the plates share fewer than 2 classes",
+                "n_groups": n_groups}, None
+    return pd.DataFrame(records), pd.DataFrame(confusion, index=classes, columns=classes)
+
+
 def run_modelling_space(
     *,
     space_name: str,
@@ -327,10 +372,7 @@ def run_modelling_space(
     # composite class, not the bare concentration value — this is what makes
     # the "dose LDA" / confusion matrix / clustering meaningfully finer-grained
     # than the treatment-level LDA (e.g. distinguishes trt_A|0.1 from trt_A|1.0).
-    dose_label = (
-        metadata_df[treatment_col].astype(str) + " | "
-        + metadata_df[dose_col].map(lambda v: f"{float(v):g}")
-    ) if has_dose else None
+    dose_label = condition_labels(metadata_df, treatment_col, dose_col) if has_dose else None
     y_dose = dose_label.to_numpy() if has_dose else None
 
     def _save_csv(frame: pd.DataFrame, relative_name: str) -> None:
@@ -382,8 +424,6 @@ def run_modelling_space(
     result["umap_coordinates"] = umap_coordinates
 
     # ── Treatment-level LDA + leave-one-plate-out CV ────────────────────
-    logo = LeaveOneGroupOut()
-    n_groups = len(np.unique(groups))
     n_classes_t = len(np.unique(y_treatment))
 
     if n_classes_t < 2:
@@ -393,25 +433,8 @@ def run_modelling_space(
         lda_t = LinearDiscriminantAnalysis(n_components=n_lda_t, solver="svd")
         X_lda_t = lda_t.fit_transform(X_latent, y_treatment)
 
-        if n_groups < 2:
-            treatment_cv: pd.DataFrame | dict = {
-                "message": "Leave-one-plate-out CV skipped: only 1 plate group present",
-                "n_groups": n_groups,
-            }
-        else:
-            treatment_cv_records = []
-            for fold, (train_idx, test_idx) in enumerate(logo.split(X_latent, y_treatment, groups), start=1):
-                model = LinearDiscriminantAnalysis(n_components=n_lda_t, solver="svd")
-                model.fit(X_latent[train_idx], y_treatment[train_idx])
-                prediction = model.predict(X_latent[test_idx])
-                treatment_cv_records.append({
-                    "fold": fold,
-                    "held_out_plate": groups[test_idx[0]],
-                    "accuracy": accuracy_score(y_treatment[test_idx], prediction),
-                    "balanced_accuracy": balanced_accuracy_score(y_treatment[test_idx], prediction),
-                    "macro_f1": f1_score(y_treatment[test_idx], prediction, average="macro", zero_division=0),
-                })
-            treatment_cv = pd.DataFrame(treatment_cv_records)
+        treatment_cv, _ = _leave_one_plate_out(X_latent, y_treatment, groups, sorted(np.unique(y_treatment)))
+        if isinstance(treatment_cv, pd.DataFrame):
             _save_csv(treatment_cv, "treatment_lda_cv.csv")
 
         if directories is not None:
@@ -441,30 +464,9 @@ def run_modelling_space(
         lda_coordinates_df["dose_label"] = dose_label.to_numpy()
         _save_csv(lda_coordinates_df, "lda_coordinates.csv")
 
-        if n_groups < 2:
-            dose_cv: pd.DataFrame | dict = {
-                "message": "Leave-one-plate-out CV skipped: only 1 plate group present",
-                "n_groups": n_groups,
-            }
-            cm_df = None
-        else:
-            dose_cv_records = []
-            cm_sum = np.zeros((len(dose_classes), len(dose_classes)), dtype=int)
-            for fold, (train_idx, test_idx) in enumerate(logo.split(X_latent, y_dose, groups), start=1):
-                model = LinearDiscriminantAnalysis(n_components=n_lda_d, solver="svd")
-                model.fit(X_latent[train_idx], y_dose[train_idx])
-                prediction = model.predict(X_latent[test_idx])
-                dose_cv_records.append({
-                    "fold": fold,
-                    "held_out_plate": groups[test_idx[0]],
-                    "accuracy": accuracy_score(y_dose[test_idx], prediction),
-                    "balanced_accuracy": balanced_accuracy_score(y_dose[test_idx], prediction),
-                    "macro_f1": f1_score(y_dose[test_idx], prediction, average="macro", zero_division=0),
-                })
-                cm_sum += confusion_matrix(y_dose[test_idx], prediction, labels=dose_classes)
-            dose_cv = pd.DataFrame(dose_cv_records)
+        dose_cv, cm_df = _leave_one_plate_out(X_latent, y_dose, groups, dose_classes)
+        if isinstance(dose_cv, pd.DataFrame):
             _save_csv(dose_cv, "dose_lda_cv.csv")
-            cm_df = pd.DataFrame(cm_sum, index=dose_classes, columns=dose_classes)
             if directories is not None:
                 cm_df.to_csv(
                     validate_output_path(Path(directories["results"]) / "confusion_matrix.csv", overwrite_existing_outputs)

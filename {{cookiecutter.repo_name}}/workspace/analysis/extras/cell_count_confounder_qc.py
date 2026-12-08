@@ -19,10 +19,17 @@ def _(mo):
     Low cell count can be toxicity or proliferation biology, so **no well is
     removed and no feature is corrected automatically**.
 
-    This notebook reads NB02's immutable checkpoints, records the evidence,
-    and can create an explicitly activated derived checkpoint. After applying
-    a decision, return to **NB03** (not directly to NB04) so every downstream
-    metric is recomputed from the same data.
+    This notebook reads the NB02 checkpoints, records the evidence, and can save a
+    corrected copy of the profiles under `profiles/<experiment>/cell_count_qc/` and
+    **activate** it. NB03 to NB07 then analyse the copy instead of the NB02 files.
+
+    - After a decision, run **NB03** again, then NB05 to NB07. Turn on **Overwrite
+      existing outputs** there, because their results will change.
+    - **Keep** switches back to the NB02 profile.
+    - If NB02 runs again, the copy is out of date and the notebooks stop until you
+      apply a decision again.
+    - Regression corrects the well profiles only. Single-cell analysis uses the cells
+      of the wells that remain.
     """)
     return
 
@@ -58,15 +65,15 @@ def _(Path, sys):
         filter_wells,
         pca_cell_count_associations,
     )
+    from hca_pipeline.checkpoints import set_active_profile, single_cell_ready_path
     from hca_pipeline.config import ExperimentConfig
     from hca_pipeline.feature_select import infer_feature_cols, select_features
-    from hca_pipeline.io import file_sha256, write_active_profile_manifest, write_parquet_protected
-    from hca_pipeline.metadata import CELL_COUNT_METADATA_COLUMN
+    from hca_pipeline.io import write_parquet_protected
+    from hca_pipeline.metadata import CELL_COUNT_METADATA_COLUMN, enforce_pascalcase_metadata_columns
     from hca_pipeline.normalize import (
         clean_features_before_normalization,
         drop_extreme_magnitude_features,
         drop_near_zero_mad_features,
-        enforce_pascalcase_metadata_columns,
         normalize_per_plate_mad_robustize,
     )
     return (
@@ -80,12 +87,12 @@ def _(Path, sys):
         drop_near_zero_mad_features,
         enforce_pascalcase_metadata_columns,
         filter_wells,
-        file_sha256,
         infer_feature_cols,
         normalize_per_plate_mad_robustize,
         pca_cell_count_associations,
         select_features,
-        write_active_profile_manifest,
+        set_active_profile,
+        single_cell_ready_path,
         write_parquet_protected,
     )
 
@@ -104,8 +111,8 @@ def _(ExperimentConfig, REPO_ROOT, experiment_id):
     CONFIG = ExperimentConfig.load(REPO_ROOT, EXPERIMENT_ID)
     PROFILE_DIR = REPO_ROOT / "workspace" / "profiles" / EXPERIMENT_ID
     ANALYSIS_DIR = REPO_ROOT / "workspace" / "analysis" / EXPERIMENT_ID
-    CACHE_DIR = PROFILE_DIR / "cache"
     OUTPUT_DIR = PROFILE_DIR / "outputs"
+    CACHE_DIR = OUTPUT_DIR / "cache"
     QC_RESULTS_DIR = ANALYSIS_DIR / "results" / "cell_count_qc"
     QC_FIGURES_DIR = ANALYSIS_DIR / "figures" / "cell_count_qc"
     for _directory in (QC_RESULTS_DIR, QC_FIGURES_DIR):
@@ -114,11 +121,11 @@ def _(ExperimentConfig, REPO_ROOT, experiment_id):
 
 
 @app.cell
-def _(CACHE_DIR, CELL_COUNT_METADATA_COLUMN, CONFIG, OUTPUT_DIR, infer_feature_cols, pd):
+def _(CACHE_DIR, CELL_COUNT_METADATA_COLUMN, CONFIG, OUTPUT_DIR, REPO_ROOT, infer_feature_cols, pd, single_cell_ready_path):
     CANONICAL_PER_WELL = OUTPUT_DIR / "per_well_features_selected.parquet"
     AGGREGATED_PER_WELL = CACHE_DIR / "per_well_aggregated.parquet"
-    CANONICAL_SINGLE_CELL = CACHE_DIR / "single_cell_ready.parquet"
-    _missing = [p for p in (CANONICAL_PER_WELL, AGGREGATED_PER_WELL, CANONICAL_SINGLE_CELL) if not p.exists()]
+    CANONICAL_SINGLE_CELL = single_cell_ready_path(CONFIG, REPO_ROOT / "workspace")
+    _missing = [p for p in (CANONICAL_PER_WELL, AGGREGATED_PER_WELL) if not p.exists()]
     if _missing:
         raise FileNotFoundError("Run NB02 first. Missing checkpoint(s):\n" + "\n".join(map(str, _missing)))
 
@@ -128,7 +135,7 @@ def _(CACHE_DIR, CELL_COUNT_METADATA_COLUMN, CONFIG, OUTPUT_DIR, infer_feature_c
     if CELL_COUNT_METADATA_COLUMN not in df_profile:
         raise ValueError(f"NB02 output lacks {CELL_COUNT_METADATA_COLUMN}; rerun NB01 and NB02.")
     print(f"✓ Loaded canonical NB02 profile: {len(df_profile):,} wells × {len(feature_cols):,} features")
-    print(f"  This notebook has not changed the active pipeline checkpoint.")
+    print("  The NB02 files are never changed by this notebook.")
     return AGGREGATED_PER_WELL, CANONICAL_PER_WELL, CANONICAL_SINGLE_CELL, CONFIG_RESOLVED, df_profile, feature_cols
 
 
@@ -196,7 +203,7 @@ def _(CELL_COUNT_METADATA_COLUMN, df_profile, mo, pd):
             "Control-based regression": "regress",
             "Exclude + re-normalize, then control-based regression": "hybrid",
         },
-        value="keep",
+        value="Keep canonical profile (recommended unless evidence is convincing)",
         label="Reviewed decision",
     )
     minimum_cells = mo.ui.number(
@@ -204,7 +211,7 @@ def _(CELL_COUNT_METADATA_COLUMN, df_profile, mo, pd):
         value=max(1, int(_counts.quantile(0.10))), label="Manual minimum cells per well",
     )
     confirm = mo.ui.checkbox(label="I reviewed the plots and understand that cell count can be biological")
-    apply_decision = mo.ui.run_button(label="Create and activate reviewed checkpoint")
+    apply_decision = mo.ui.run_button(label="Apply the decision")
     mo.vstack([strategy, minimum_cells, confirm, apply_decision])
     return apply_decision, confirm, minimum_cells, strategy
 
@@ -226,7 +233,6 @@ def _(
     drop_near_zero_mad_features,
     enforce_pascalcase_metadata_columns,
     evidence,
-    file_sha256,
     feature_cols,
     filter_wells,
     infer_feature_cols,
@@ -235,9 +241,9 @@ def _(
     normalize_per_plate_mad_robustize,
     pd,
     select_features,
+    set_active_profile,
     strategy,
     timezone,
-    write_active_profile_manifest,
     write_parquet_protected,
     df_profile,
 ):
@@ -253,14 +259,8 @@ def _(
         _slopes_path = QC_RESULTS_DIR / "regression_slopes.csv"
 
         if _strategy == "keep":
-            _manifest = {
-                "active": False,
-                "source": "canonical_nb02",
-                "decision": "keep",
-                "decided_at_utc": datetime.now(timezone.utc).isoformat(),
-            }
-            _manifest_path = write_active_profile_manifest(PROFILE_DIR, _manifest)
-            print(f"✓ Canonical NB02 checkpoint remains active: {_manifest_path}")
+            set_active_profile(PROFILE_DIR, None, "keep")
+            print("✓ NB03 to NB07 use the NB02 profile.")
         else:
             if _strategy in {"regress", "hybrid"} and evidence.classification != "technical_confounding_supported":
                 raise ValueError(
@@ -276,24 +276,25 @@ def _(
                 _audit.to_csv(_audit_path, index=False)
                 _features = infer_feature_cols(_working)
                 _working, _features, _ = clean_features_before_normalization(
-                    _working, _features, max_missing_fraction=0.20
+                    _working, _features, max_missing_fraction=CONFIG_RESOLVED.max_missing_fraction
                 )
+                _norm_control = CONFIG_RESOLVED.norm_control or CONFIG_RESOLVED.negcon_values[0]
                 _working, _features, _ = drop_near_zero_mad_features(
                     _working, _features,
                     plate_col=CONFIG_RESOLVED.plate_col,
                     control_col=CONFIG_RESOLVED.control_type_col,
                     negcon_values=CONFIG_RESOLVED.negcon_values,
-                    norm_control=CONFIG_RESOLVED.negcon_values[0], mad_epsilon=1e-8,
+                    norm_control=_norm_control, mad_epsilon=CONFIG_RESOLVED.mad_epsilon,
                 )
                 _working = normalize_per_plate_mad_robustize(
                     _working, "infer", plate_col=CONFIG_RESOLVED.plate_col,
                     control_col=CONFIG_RESOLVED.control_type_col,
                     negcon_values=CONFIG_RESOLVED.negcon_values,
-                    norm_control=CONFIG_RESOLVED.negcon_values[0],
+                    norm_control=_norm_control,
                 )
                 _working = enforce_pascalcase_metadata_columns(_working)
                 _working, _, _ = drop_extreme_magnitude_features(
-                    _working, infer_feature_cols(_working), max_abs_value=1e6
+                    _working, infer_feature_cols(_working), max_abs_value=CONFIG_RESOLVED.max_normalized_magnitude
                 )
                 _derived = select_features(_working, "infer")
             else:
@@ -327,68 +328,36 @@ def _(
             }
             _decision_path = QC_RESULTS_DIR / "decision.json"
             _decision_path.write_text(json.dumps(_decision, indent=2) + "\n", encoding="utf-8")
-            _manifest_path = write_active_profile_manifest(
-                PROFILE_DIR,
-                {
-                    "active": True,
-                    "source": "cell_count_qc",
-                    "strategy": _strategy,
-                    "per_well_path": str(_per_well_path.relative_to(PROFILE_DIR)),
-                    "single_cell_path": str(_single_cell_path.relative_to(PROFILE_DIR)),
-                    "per_well_sha256": file_sha256(_per_well_path),
-                    "single_cell_sha256": file_sha256(_single_cell_path),
-                    "decision_path": str(_decision_path),
-                    "activated_at_utc": datetime.now(timezone.utc).isoformat(),
-                },
-            )
             print(f"✓ Derived per-well checkpoint: {_pw_status} — {_per_well_path}")
             print(f"✓ Derived single-cell checkpoint: {_sc_status} — {_single_cell_path}")
-            print(f"✓ Active checkpoint manifest: {_manifest_path}")
-            print("NEXT: restart/rerun NB03, then continue with NB04 → NB05 → NB06.")
+            set_active_profile(
+                PROFILE_DIR,
+                {_per_well_path.name: _per_well_path, _single_cell_path.name: _single_cell_path},
+                _strategy,
+            )
+            print("✓ Activated. NEXT: run NB03, then NB05 to NB07, with 'Overwrite existing outputs' on.")
     return
 
 
 @app.cell
 def _(mo):
     mo.md(r"""
-    ## Save analysis record
+    ## Save the analysis record
 
-    Click once to save the currently displayed state as matching HTML and PDF
-    files under `reports/`, without re-running any analysis cells.
+    Save the notebook's **current session** as HTML and PDF without rerunning cells.
     """)
     return
 
 
 @app.cell
-def _(mo):
-    from hca_pipeline.report_export import make_live_report_capture
+def _(EXPERIMENT_ID, mo):
+    from hca_pipeline.report_export import SessionReportSaver
 
-    report_capture = make_live_report_capture(mo)
-    report_capture
-    return (report_capture,)
-
-
-@app.cell
-def _(EXPERIMENT_ID, Path, REPO_ROOT, mo, report_capture):
-    _capture = report_capture.value
-    mo.stop(not _capture.get("capture_id") or not _capture.get("captured_html"))
-
-    from hca_pipeline.report_export import save_live_report_snapshot
-
-    _notebook_file = Path(__file__).resolve()
-    _reports_dir = REPO_ROOT / "workspace" / "analysis" / EXPERIMENT_ID / "reports"
-    with mo.status.spinner(title="Saving current session as HTML and PDF (no cell re-execution)"):
-        _html_path, _pdf_path = save_live_report_snapshot(
-            _capture["captured_html"],
-            _reports_dir,
-            _notebook_file.stem,
-            title=f"{EXPERIMENT_ID} — {_notebook_file.stem}",
-            captured_at=_capture["capture_id"],
-        )
-    mo.callout(
-        mo.md(f"✓ Analysis record saved without re-running cells.\n\n- HTML: `{_html_path}`\n- PDF: `{_pdf_path}`"),
-        kind="success",
+    _report_saver = SessionReportSaver(
+        basename=f"{EXPERIMENT_ID}_cell_count_confounder_qc",
+        suggested_directory=f"workspace/analysis/{EXPERIMENT_ID}/reports",
     )
+    mo.ui.anywidget(_report_saver)
     return
 
 
