@@ -25,6 +25,15 @@ jobs:
       - uses: prefix-dev/setup-pixi@v0.11.3
         with:
           manifest-path: ${{ runner.temp }}/lcp-nanotoxicology/pixi.toml
+          run-install: ${{ runner.os != 'Windows' }}
+
+      # shortcut: harmonypy 2.x has no Windows wheel and its source does not build with plain MSVC, so the
+      # Windows job leaves it out (only NB05's optional Harmony step uses it; no test does). Users build it
+      # with scripts/install_windows.bat (ClangCL). Remove this step when harmonypy publishes Windows wheels.
+      - name: Leave out harmonypy on Windows
+        if: runner.os == 'Windows'
+        working-directory: ${{ runner.temp }}/lcp-nanotoxicology
+        run: pixi remove --pypi harmonypy
 
       - name: Run the pipeline tests
         working-directory: ${{ runner.temp }}/lcp-nanotoxicology
