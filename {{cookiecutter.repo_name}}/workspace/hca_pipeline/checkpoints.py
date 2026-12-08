@@ -238,7 +238,7 @@ def active_profile_path(nb02_path: Path) -> Path:
         raise ValueError(f"NB02 ran again after the corrected {nb02_path.name} was made. {redo}")
     if file_record(copy, role="input").get("sha256") != copy_sha256:
         raise ValueError(f"The corrected copy {copy} is missing or was changed. {redo}")
-    print(f"ℹ Using the cell-count corrected copy ({strategy}) instead of the NB02 file: {copy}")
+    print(f"NOTE: Using the cell-count corrected copy ({strategy}) instead of the NB02 file: {copy}")
     return copy
 
 

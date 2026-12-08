@@ -298,7 +298,7 @@ def _write_protected(
             old.parent.mkdir(exist_ok=True)
             path.replace(old)
             new.replace(path)
-            print(f"⚠ {path.name} changed. The earlier file is now {old}")
+            print(f"WARNING: {path.name} changed. The earlier file is now {old}")
             return "replaced"
     raise FileExistsError(
         f"Not replaced, because the new result differs from the existing file: {path}. "
