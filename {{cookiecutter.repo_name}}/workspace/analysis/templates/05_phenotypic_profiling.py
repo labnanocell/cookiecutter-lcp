@@ -30,7 +30,9 @@ def _(mo):
     confounder, and compare modelling spaces before selecting the result used
     downstream.
 
-    **Input:** `per_well_features_selected.parquet` (from NB02), optional `cv_summary.csv` (from NB02)
+    **Input:** `per_well_features_selected.parquet` (from NB02), optional `cv_summary.csv` (from NB02),
+    `activity.parquet` and `go_nogo.json` (from NB03). From Section 6 on, only active conditions
+    and negative controls are modelled (see **Activity gate** below).
     **Output:** profile-QC summaries, PCA/UMAP figures, optional Harmony-corrected coordinates,
     LDA models, loadings, CV results, confusion matrices, KMeans models, and an
     evidence-based uncorrected-vs-Harmony comparison. NB05 owns the canonical
@@ -181,6 +183,7 @@ def _(Path):
         raise FileNotFoundError(f"hca_pipeline package directory not found: {_pipelines_dir / 'hca_pipeline'}")
     sys.path.insert(0, str(_pipelines_dir))
 
+    from hca_pipeline.activity import load_activity_gate
     from hca_pipeline.config import ExperimentConfig
     from hca_pipeline.feature_select import infer_feature_cols
     from hca_pipeline.io import write_csv_protected
@@ -209,6 +212,7 @@ def _(Path):
         categorical_palette,
         get_qc_metric,
         infer_feature_cols,
+        load_activity_gate,
         plot_fingerprint_heatmap,
         qc_record,
         run_modelling_space,
@@ -1704,6 +1708,85 @@ def _(
 @app.cell
 def _(mo):
     mo.md(r"""
+    ## Activity gate (from NB03)
+
+    **What:** from Section 6 on, this notebook models the **active** conditions of NB03
+    (activity mAP against the negative controls, q < 0.05) and the negative-control wells.
+    Sections 1–5 are technical QC and batch correction and use every well. Inactive and
+    not-testable conditions are listed below and in `results/activity_gate_nb05.csv`.
+
+    **Reason:** the shape of a profile that is not different from the controls is mostly noise,
+    so classifying or clustering it can mislead.
+
+    **Assumptions:** filtering to active conditions is a **selection step**. Later statistics on
+    the kept conditions (LDA accuracy, silhouette, PERMANOVA, clustering, replicate similarity)
+    are not independent of it and look better than on an unselected set. A condition is one
+    treatment at one dose, with time points and cell types pooled. Without current NB03 results
+    every condition is analysed and a warning is shown.
+    """)
+    return
+
+
+@app.cell
+def _(mo):
+    include_all_input = mo.ui.checkbox(
+        value=False, label="Include all conditions (also inactive and not testable)"
+    )
+    include_all_input
+    return (include_all_input,)
+
+
+@app.cell
+def _(
+    CONFIG,
+    INPUT_PARQUET,
+    OVERWRITE_EXISTING_OUTPUTS,
+    RESULTS_DIR,
+    df,
+    include_all_input,
+    load_activity_gate,
+    mo,
+    negcon_mask,
+    write_csv_protected,
+):
+    activity_gate = load_activity_gate(
+        RESULTS_DIR / "quality_metrics", INPUT_PARQUET, df, negcon_mask,
+        treatment_col=CONFIG.treatment_col, dose_col=CONFIG.concentration_col,
+        include_all=include_all_input.value,
+    )
+    _path = RESULTS_DIR / "activity_gate_nb05.csv"
+    _status = write_csv_protected(activity_gate.conditions, _path, overwrite=OVERWRITE_EXISTING_OUTPUTS)
+    mo.vstack([
+        mo.callout(mo.md(activity_gate.message), kind=activity_gate.kind),
+        mo.md("### Inactive and not-testable conditions"),
+        activity_gate.not_active,
+        mo.md(f"Status of every condition ({_status}): `{_path}`"),
+    ])
+    return (activity_gate,)
+
+
+@app.cell
+def _(X, activity_gate, df, mo, negcon_mask):
+    mo.stop(
+        activity_gate.n_included == 0,
+        mo.callout(
+            mo.md(
+                "**Sections 6–10 skipped: there is no condition to model.** Turn on "
+                "'Include all conditions' above to model the inactive ones."
+            ),
+            kind="warn",
+        ),
+    )
+    gate_keep = activity_gate.keep.to_numpy()
+    df_gated = df[gate_keep]
+    X_gated = X[gate_keep]
+    negcon_gated = negcon_mask[gate_keep]
+    return X_gated, df_gated, gate_keep, negcon_gated
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
     ## Section 6 — Parallel modelling analyses
 
     The same UMAP, LDA, leave-one-plate-out validation, clustering, and multivariate QC are run
@@ -1725,11 +1808,12 @@ def _(
     RUN_ANALYSIS_SPACES,
     SPACE_DIRECTORIES,
     UMAP_OK,
-    df,
+    df_gated,
+    gate_keep,
     joblib,
     meta_cols,
     mo,
-    negcon_mask,
+    negcon_gated,
     pd,
     plt,
     run_modelling_space,
@@ -1740,12 +1824,12 @@ def _(
     def _export_with_full_metadata(values, columns, directories_key, filename, extra=None):
         """Re-export a coordinate/label array with the full Metadata_* column set
         (+ "_dose_label") so every row remains traceable to its condition."""
-        out_df = df[meta_cols + ["_dose_label"]].copy()
+        out_df = df_gated[meta_cols + ["_dose_label"]].copy()
         if extra is not None:
             for col, series in extra.items():
                 out_df[col] = series
         if values is not None:
-            coord_df = pd.DataFrame(values, columns=columns, index=df.index)
+            coord_df = pd.DataFrame(values, columns=columns, index=df_gated.index)
             out_df = pd.concat([out_df, coord_df], axis=1)
         path = directories_key / filename
         return write_csv_protected(out_df, path, overwrite=OVERWRITE_EXISTING_OUTPUTS)
@@ -1777,12 +1861,12 @@ def _(
         _result = run_modelling_space(
             space_name=_space_name,
             space_label=_space["label"],
-            X_latent=_space["X_latent"],
-            metadata_df=df,
+            X_latent=_space["X_latent"][gate_keep],
+            metadata_df=df_gated,
             treatment_col=CONFIG.treatment_col,
             plate_col=CONFIG.plate_col,
             dose_col=CONFIG.concentration_col if CONFIG.has_dose_axis else None,
-            negcon_mask=negcon_mask.to_numpy(),
+            negcon_mask=negcon_gated.to_numpy(),
             directories=None,
             random_state=RANDOM_STATE,
             n_qc_permutations=N_QC_PERMUTATIONS,
@@ -1806,12 +1890,12 @@ def _(
 
             _fig, _axes = plt.subplots(1, 3, figsize=(18, 5))
             scatter_panel(_axes[0], _result["umap_coordinates"][:, 0], _result["umap_coordinates"][:, 1],
-                          df[CONFIG.treatment_col].tolist(), "Treatment")
+                          df_gated[CONFIG.treatment_col].tolist(), "Treatment")
             scatter_panel(_axes[1], _result["umap_coordinates"][:, 0], _result["umap_coordinates"][:, 1],
-                          df[CONFIG.plate_col].tolist(), "Plate")
+                          df_gated[CONFIG.plate_col].tolist(), "Plate")
             if CONFIG.concentration_col:
                 scatter_panel(_axes[2], _result["umap_coordinates"][:, 0], _result["umap_coordinates"][:, 1],
-                              df[CONFIG.concentration_col].tolist(), "Concentration", continuous=True)
+                              df_gated[CONFIG.concentration_col].tolist(), "Concentration", continuous=True)
             for _ax in _axes:
                 _ax.set_xlabel("UMAP 1")
                 _ax.set_ylabel("UMAP 2")
@@ -1858,10 +1942,10 @@ def _(
                 print(f"  ✓ confusion_matrix.csv {_status}")
 
             _fig, _axes = plt.subplots(1, 2, figsize=(14, 5))
-            scatter_panel(_axes[0], _dose_lda["X_lda"][:, 0], _dose_lda["X_lda"][:, 1],
-                          df[CONFIG.treatment_col].tolist(), "Treatment")
-            scatter_panel(_axes[1], _dose_lda["X_lda"][:, 0], _dose_lda["X_lda"][:, 1],
-                          df[CONFIG.plate_col].tolist(), "Plate")
+            _ld = _dose_lda["X_lda"]
+            _ld2 = _ld[:, 1] if _ld.shape[1] > 1 else 0 * _ld[:, 0]  # two classes give one axis
+            scatter_panel(_axes[0], _ld[:, 0], _ld2, df_gated[CONFIG.treatment_col].tolist(), "Treatment")
+            scatter_panel(_axes[1], _ld[:, 0], _ld2, df_gated[CONFIG.plate_col].tolist(), "Plate")
             for _ax in _axes:
                 _ax.set_xlabel("LD1")
                 _ax.set_ylabel("LD2")
@@ -1931,7 +2015,7 @@ def _(RUN_COMPACT_FINGERPRINT_PREVIEW, mo, print):
 
 
 @app.cell
-def _(CONFIG, compact_fingerprint_preview_gate, df, negcon_mask, pd):
+def _(CONFIG, compact_fingerprint_preview_gate, df_gated, negcon_gated, pd):
     assert compact_fingerprint_preview_gate
     def format_concentration(value):
         try:
@@ -1959,17 +2043,17 @@ def _(CONFIG, compact_fingerprint_preview_gate, df, negcon_mask, pd):
 
     if CONFIG.has_dose_axis and CONFIG.concentration_col:
         _condition = (
-            df[CONFIG.treatment_col].astype(str) + "__" + df[CONFIG.concentration_col].map(format_concentration)
+            df_gated[CONFIG.treatment_col].astype(str) + "__" + df_gated[CONFIG.concentration_col].map(format_concentration)
         )
-        _concentration_label = df[CONFIG.concentration_col].map(format_concentration)
+        _concentration_label = df_gated[CONFIG.concentration_col].map(format_concentration)
     else:
-        _condition = df[CONFIG.treatment_col].astype(str)
-        _concentration_label = pd.Series("", index=df.index)
+        _condition = df_gated[CONFIG.treatment_col].astype(str)
+        _concentration_label = pd.Series("", index=df_gated.index)
 
-    df_fp = df.assign(Metadata_Condition=_condition, Metadata_Concentration_Label=_concentration_label)
+    df_fp = df_gated.assign(Metadata_Condition=_condition, Metadata_Concentration_Label=_concentration_label)
 
     condition_table = (
-        df_fp.loc[~negcon_mask, [CONFIG.treatment_col, "Metadata_Concentration_Label", "Metadata_Condition"]]
+        df_fp.loc[~negcon_gated, [CONFIG.treatment_col, "Metadata_Concentration_Label", "Metadata_Condition"]]
         .drop_duplicates()
         .rename(columns={"Metadata_Concentration_Label": "_concentration_label_sort"})
     )
@@ -1997,7 +2081,7 @@ def _(
     df_fp,
     feat_cols,
     feature_category,
-    negcon_mask,
+    negcon_gated,
     validate_output_path,
     write_csv_protected,
 ):
@@ -2005,7 +2089,7 @@ def _(
     effect_long_df = calculate_within_plate_effects(
         df_fp, feat_cols,
         condition_table=condition_table,
-        negative_control_mask=negcon_mask,
+        negative_control_mask=negcon_gated,
         treatment_column=CONFIG.treatment_col,
         concentration_column=_conc_col,
         plate_column=CONFIG.plate_col,
@@ -2016,7 +2100,7 @@ def _(
         effect_long_df = calculate_global_effects(
             df_fp, feat_cols,
             condition_table=condition_table,
-            negative_control_mask=negcon_mask,
+            negative_control_mask=negcon_gated,
             treatment_column=CONFIG.treatment_col,
             concentration_column=_conc_col,
             plate_column=CONFIG.plate_col,
@@ -2306,7 +2390,7 @@ def _(
     RUN_ANALYSIS_SPACES,
     UMAP_OK,
     analysis_results,
-    df,
+    df_gated,
     plt,
     scatter_panel,
 ):
@@ -2318,12 +2402,12 @@ def _(
                 continue
             _label = MODELLING_SPACES[_space_name]["label"]
             scatter_panel(_axes[_row_index, 0], _coordinates[:, 0], _coordinates[:, 1],
-                          df[CONFIG.treatment_col].astype(str).tolist(), f"{_label} — Treatment")
+                          df_gated[CONFIG.treatment_col].astype(str).tolist(), f"{_label} — Treatment")
             scatter_panel(_axes[_row_index, 1], _coordinates[:, 0], _coordinates[:, 1],
-                          df[CONFIG.plate_col].astype(str).tolist(), f"{_label} — Plate")
+                          df_gated[CONFIG.plate_col].astype(str).tolist(), f"{_label} — Plate")
             if CONFIG.concentration_col:
                 scatter_panel(_axes[_row_index, 2], _coordinates[:, 0], _coordinates[:, 1],
-                              df[CONFIG.concentration_col].tolist(), f"{_label} — Concentration", continuous=True)
+                              df_gated[CONFIG.concentration_col].tolist(), f"{_label} — Concentration", continuous=True)
             for _ax in _axes[_row_index]:
                 _ax.set_xlabel("UMAP 1")
                 _ax.set_ylabel("UMAP 2")
@@ -2524,17 +2608,17 @@ def _(LedoitWolf, cosine_similarity, np, pdist, rankdata, squareform):
 
 
 @app.cell
-def _(X, compute_similarity_matrix, exploratory_extensions_gate, np):
+def _(X_gated, compute_similarity_matrix, exploratory_extensions_gate, np):
     assert exploratory_extensions_gate
     SIMILARITY_METRICS = ["pearson", "cosine", "spearman", "euclidean", "mahalanobis"]
 
     similarity_matrices = {}
     for _metric in SIMILARITY_METRICS:
-        _sim = compute_similarity_matrix(X, _metric)
+        _sim = compute_similarity_matrix(X_gated, _metric)
         if _sim is not None:
             similarity_matrices[_metric] = _sim
 
-    print(f"Profiles: {X.shape[0]} wells x {X.shape[1]} features\n")
+    print(f"Profiles: {X_gated.shape[0]} wells x {X_gated.shape[1]} features\n")
     for _metric, _sim in similarity_matrices.items():
         _off_diag = _sim[~np.eye(_sim.shape[0], dtype=bool)]
         print(
@@ -2568,7 +2652,7 @@ def _(mo):
 
 
 @app.cell
-def _(CONFIG, df, exploratory_extensions_gate, mo):
+def _(CONFIG, df_gated, exploratory_extensions_gate, mo):
     assert exploratory_extensions_gate
     _candidate_columns = [
         getattr(CONFIG, "treatment_col", None),
@@ -2581,7 +2665,7 @@ def _(CONFIG, df, exploratory_extensions_gate, mo):
         "Metadata_Time",
     ]
     heatmap_metadata_columns = list(dict.fromkeys(
-        _column for _column in _candidate_columns if _column and _column in df.columns
+        _column for _column in _candidate_columns if _column and _column in df_gated.columns
     ))
     _default_annotations = [
         _column
@@ -2607,12 +2691,12 @@ def _(CONFIG, df, exploratory_extensions_gate, mo):
 
 
 @app.cell
-def _(categorical_palette, df, heatmap_annotations_input, heatmap_order_input, pd, sns):
+def _(categorical_palette, df_gated, heatmap_annotations_input, heatmap_order_input, pd, sns):
     heatmap_order_column = (
         None if heatmap_order_input.value == "Hierarchical similarity" else heatmap_order_input.value
     )
     heatmap_annotation_columns = list(heatmap_annotations_input.value)
-    heatmap_metadata = df.reset_index(drop=True)
+    heatmap_metadata = df_gated.reset_index(drop=True)
     heatmap_annotation_palettes = {}
     heatmap_annotation_colors = pd.DataFrame(index=heatmap_metadata.index)
 
@@ -2853,7 +2937,7 @@ def _(SIMILARITY_FIGS_DIR, linkage, np, plt, similarity_matrices, squareform):
 @app.cell
 def _(
     CONFIG,
-    df,
+    df_gated,
     fcluster,
     linkage,
     matrix_correlation_df,
@@ -2862,7 +2946,7 @@ def _(
     similarity_matrices,
     squareform,
 ):
-    _n_treatments = df[CONFIG.treatment_col].nunique()
+    _n_treatments = df_gated[CONFIG.treatment_col].nunique()
     _rows = []
     for _metric, _sim in similarity_matrices.items():
         _off_diag = _sim[~np.eye(_sim.shape[0], dtype=bool)]
@@ -2914,13 +2998,13 @@ def _(mo):
 
 
 @app.cell
-def _(CONFIG, RANDOM_STATE, X, df, np):
+def _(CONFIG, RANDOM_STATE, X_gated, df_gated, np):
     from hca_pipeline.metrics_qc import null_distribution_batch_aware
 
     null_dist = null_distribution_batch_aware(
-        X,
-        df[CONFIG.treatment_col].to_numpy(),
-        plate_labels=df[CONFIG.plate_col].to_numpy(),
+        X_gated,
+        df_gated[CONFIG.treatment_col].to_numpy(),
+        plate_labels=df_gated[CONFIG.plate_col].to_numpy(),
         n_pairs=10_000,
         seed=RANDOM_STATE,
     )
@@ -2929,14 +3013,14 @@ def _(CONFIG, RANDOM_STATE, X, df, np):
             "ℹ Batch-aware null distribution is unavailable for a single plate; "
             "using random cross-treatment pairs without a plate constraint."
         )
-        _labels = df[CONFIG.treatment_col].to_numpy()
+        _labels = df_gated[CONFIG.treatment_col].to_numpy()
         _eligible_i, _eligible_j = np.where(_labels[:, None] != _labels[None, :])
         _upper = _eligible_i < _eligible_j
         _eligible_i, _eligible_j = _eligible_i[_upper], _eligible_j[_upper]
         _rng = np.random.default_rng(42)
         _chosen = _rng.choice(len(_eligible_i), size=min(10_000, len(_eligible_i)), replace=False)
         null_dist = np.asarray(
-            [np.corrcoef(X[_eligible_i[k]], X[_eligible_j[k]])[0, 1] for k in _chosen],
+            [np.corrcoef(X_gated[_eligible_i[k]], X_gated[_eligible_j[k]])[0, 1] for k in _chosen],
             dtype=float,
         )
         null_dist = null_dist[np.isfinite(null_dist)]
@@ -2979,13 +3063,13 @@ def _(CONFIG, RANDOM_STATE, X, df, np):
 def _(
     CONFIG,
     SIMILARITY_FIGS_DIR,
-    df,
+    df_gated,
     np,
     null_dist,
     plt,
     similarity_matrices,
 ):
-    _labels = df[CONFIG.treatment_col].to_numpy()
+    _labels = df_gated[CONFIG.treatment_col].to_numpy()
     _pearson = similarity_matrices["pearson"]
 
     _intra, _inter = [], []
@@ -3012,14 +3096,14 @@ def _(
 @app.cell
 def _(
     CONFIG,
-    df,
+    df_gated,
     null_dist,
     pd,
     percent_replicating_simplified,
     similarity_matrices,
 ):
     _pr, _medians, _threshold = percent_replicating_simplified(
-        similarity_matrices["pearson"], df[CONFIG.treatment_col].to_numpy(), null_dist,
+        similarity_matrices["pearson"], df_gated[CONFIG.treatment_col].to_numpy(), null_dist,
     )
     pr_simplified_df = pd.DataFrame(
         [
@@ -3101,7 +3185,7 @@ def _(
     CONFIG,
     RESULTS_DIR,
     SIMILARITY_FIGS_DIR,
-    df,
+    df_gated,
     pd,
     plt,
     similarity_matrices,
@@ -3112,7 +3196,7 @@ def _(
         _map_by_treatment = _map_df.groupby("treatment")["PC_mAP_copairs"].mean()
 
         _pearson = similarity_matrices["pearson"]
-        _labels = df[CONFIG.treatment_col].to_numpy()
+        _labels = df_gated[CONFIG.treatment_col].to_numpy()
         _intra_median = {}
         for _label in _map_by_treatment.index:
             _idx = np.where(_labels == _label)[0]
@@ -3158,7 +3242,7 @@ def _(mo):
 def _(
     OVERWRITE_EXISTING_OUTPUTS,
     SIMILARITY_RESULTS_DIR,
-    df,
+    df_gated,
     matrix_correlation_df,
     metric_summary_df,
     pd,
@@ -3166,7 +3250,7 @@ def _(
     similarity_matrices,
     write_csv_protected,
 ):
-    _well_ids = df.index.astype(str)
+    _well_ids = df_gated.index.astype(str)
     for _metric, _sim in similarity_matrices.items():
         _sim_df = pd.DataFrame(_sim, index=_well_ids, columns=_well_ids)
         _status = write_csv_protected(
@@ -3191,7 +3275,7 @@ def _(
     INPUT_PARQUET,
     REPO_ROOT,
     SIMILARITY_RESULTS_DIR,
-    X,
+    X_gated,
     datetime,
     feat_cols,
     json,
@@ -3217,7 +3301,7 @@ def _(
         "experiment_id": CONFIG.experiment_id,
         "timestamp": datetime.datetime.now().isoformat(),
         "git_hash": _git_hash,
-        "n_wells": int(X.shape[0]),
+        "n_wells": int(X_gated.shape[0]),
         "n_features": int(len(feat_cols)),
         "metrics_computed": list(similarity_matrices.keys()),
         "pearson_cosine_equivalence_r": pearson_cosine_equivalence_r,
@@ -3367,7 +3451,7 @@ def _(exploratory_extensions_gate):
 
 @app.cell
 def _(
-    X,
+    X_gated,
     graph_knn_neighbors_input,
     kneighbors_graph,
     np,
@@ -3378,9 +3462,9 @@ def _(
     # Section 8b's similarity matrices as-is (shifted from [-1, 1] to [0, 1]
     # since spectral clustering requires a nonnegative affinity) rather than
     # recomputing them a second time.
-    _n_neighbors = min(int(graph_knn_neighbors_input.value), max(1, X.shape[0] - 1))
+    _n_neighbors = min(int(graph_knn_neighbors_input.value), max(1, X_gated.shape[0] - 1))
     _knn_graph = kneighbors_graph(
-        X, n_neighbors=_n_neighbors, mode="connectivity", include_self=False,
+        X_gated, n_neighbors=_n_neighbors, mode="connectivity", include_self=False,
     )
     # kneighbors_graph is directed (asymmetric); symmetrize into an
     # undirected affinity graph, which is what spectral clustering expects.
@@ -3388,7 +3472,7 @@ def _(
     knn_graph_affinity = np.asarray(_knn_symmetric.astype(float).todense())
 
     graph_affinities = {
-        "rbf": rbf_kernel(X),
+        "rbf": rbf_kernel(X_gated),
         "knn_graph": knn_graph_affinity,
         "cosine": (similarity_matrices["cosine"] + 1) / 2,
         "pearson": (similarity_matrices["pearson"] + 1) / 2,
@@ -3396,7 +3480,7 @@ def _(
     print(f"Affinity matrices built: {list(graph_affinities.keys())}")
     if _n_neighbors != int(graph_knn_neighbors_input.value):
         print(
-            f"ℹ k-NN neighbors reduced to {_n_neighbors} because only {X.shape[0]} wells are available."
+            f"ℹ k-NN neighbors reduced to {_n_neighbors} because only {X_gated.shape[0]} wells are available."
         )
     return (graph_affinities,)
 
@@ -3407,32 +3491,32 @@ def _(
     KMeans,
     RANDOM_STATE,
     SpectralClustering,
-    X,
+    X_gated,
     adjusted_rand_score,
     calinski_harabasz_score,
     davies_bouldin_score,
-    df,
+    df_gated,
     graph_affinities,
     graph_k_max_input,
     np,
     pd,
     silhouette_score,
 ):
-    _treatment_labels = df[CONFIG.treatment_col].astype(str).to_numpy()
+    _treatment_labels = df_gated[CONFIG.treatment_col].astype(str).to_numpy()
 
     import warnings as _warnings
 
     _rows = []
-    _max_supported_k = min(int(graph_k_max_input.value), X.shape[0] - 1)
+    _max_supported_k = min(int(graph_k_max_input.value), X_gated.shape[0] - 1)
     for _k in range(2, _max_supported_k + 1):
-        _km_labels = KMeans(n_clusters=_k, random_state=RANDOM_STATE, n_init=10).fit_predict(X)
+        _km_labels = KMeans(n_clusters=_k, random_state=RANDOM_STATE, n_init=10).fit_predict(X_gated)
         _rows.append(
             {
                 "k": _k,
                 "method": "kmeans_pca",
-                "silhouette": silhouette_score(X, _km_labels),
-                "calinski_harabasz": calinski_harabasz_score(X, _km_labels),
-                "davies_bouldin": davies_bouldin_score(X, _km_labels),
+                "silhouette": silhouette_score(X_gated, _km_labels),
+                "calinski_harabasz": calinski_harabasz_score(X_gated, _km_labels),
+                "davies_bouldin": davies_bouldin_score(X_gated, _km_labels),
                 "ari_vs_treatment": adjusted_rand_score(_treatment_labels, _km_labels),
             }
         )
@@ -3451,9 +3535,9 @@ def _(
                 {
                     "k": _k,
                     "method": f"spectral_{_affinity_name}",
-                    "silhouette": silhouette_score(X, _sc_labels),
-                    "calinski_harabasz": calinski_harabasz_score(X, _sc_labels),
-                    "davies_bouldin": davies_bouldin_score(X, _sc_labels),
+                    "silhouette": silhouette_score(X_gated, _sc_labels),
+                    "calinski_harabasz": calinski_harabasz_score(X_gated, _sc_labels),
+                    "davies_bouldin": davies_bouldin_score(X_gated, _sc_labels),
                     "ari_vs_treatment": adjusted_rand_score(_treatment_labels, _sc_labels),
                 }
             )
@@ -3474,7 +3558,7 @@ def _(
     KMeans,
     RANDOM_STATE,
     SpectralClustering,
-    X,
+    X_gated,
     adjusted_rand_score,
     graph_n_bootstrap_input,
     np,
@@ -3483,17 +3567,17 @@ def _(
     # Representative k for the stability check (the sweep above already
     # covers k's effect on cluster quality; this asks a different question —
     # holding k fixed, how much does the clustering change under resampling?).
-    _k_stability = min(6, max(2, X.shape[0] - 1))
-    _n = X.shape[0]
+    _k_stability = min(6, max(2, X_gated.shape[0] - 1))
+    _n = X_gated.shape[0]
     _n_boot = int(graph_n_bootstrap_input.value)
     _rng = np.random.RandomState(RANDOM_STATE)
 
     def _bootstrap_stability(fit_predict):
-        _base_labels = fit_predict(X)
+        _base_labels = fit_predict(X_gated)
         _aris = []
         for _ in range(_n_boot):
             _idx = _rng.choice(_n, size=_n, replace=True)
-            _boot_labels = fit_predict(X[_idx])
+            _boot_labels = fit_predict(X_gated[_idx])
             _aris.append(adjusted_rand_score(_base_labels[_idx], _boot_labels))
         return float(np.mean(_aris)), float(np.std(_aris))
 
@@ -3534,28 +3618,28 @@ def _(
     RANDOM_STATE,
     UMAP,
     UMAP_OK,
-    X,
+    X_gated,
     adjusted_rand_score,
-    df,
+    df_gated,
     graph_knn_neighbors_input,
     np,
     pd,
     silhouette_score,
     trustworthiness,
 ):
-    _treatment_labels = df[CONFIG.treatment_col].astype(str).to_numpy()
-    _n_neighbors = int(graph_knn_neighbors_input.value)
+    _treatment_labels = df_gated[CONFIG.treatment_col].astype(str).to_numpy()
+    _n_neighbors = min(int(graph_knn_neighbors_input.value), len(X_gated) - 1)
     _n_treatments = len(np.unique(_treatment_labels))
 
-    manifold_embeddings = {"pca_2d": X[:, :2]}
+    manifold_embeddings = {"pca_2d": X_gated[:, :2]}
     if UMAP_OK:
         manifold_embeddings["umap"] = UMAP(
             n_components=2, n_neighbors=_n_neighbors, min_dist=0.1, random_state=RANDOM_STATE, n_jobs=1,
-        ).fit_transform(X)
-    manifold_embeddings["isomap"] = Isomap(n_components=2, n_neighbors=_n_neighbors).fit_transform(X)
+        ).fit_transform(X_gated)
+    manifold_embeddings["isomap"] = Isomap(n_components=2, n_neighbors=_n_neighbors).fit_transform(X_gated)
     manifold_embeddings["lle"] = LocallyLinearEmbedding(
         n_components=2, n_neighbors=_n_neighbors, random_state=RANDOM_STATE,
-    ).fit_transform(X)
+    ).fit_transform(X_gated)
 
     _rows = []
     for _name, _embedding in manifold_embeddings.items():
@@ -3563,7 +3647,7 @@ def _(
         _rows.append(
             {
                 "embedding": _name,
-                "trustworthiness": trustworthiness(X, _embedding, n_neighbors=10),
+                "trustworthiness": trustworthiness(X_gated, _embedding, n_neighbors=min(10, (len(X_gated) - 1) // 2)),
                 "kmeans_silhouette_on_embedding": silhouette_score(_embedding, _km_labels),
                 "ari_vs_treatment": adjusted_rand_score(_treatment_labels, _km_labels),
             }
@@ -3578,7 +3662,7 @@ def _(
 def _(
     CONFIG,
     GRAPH_CLUSTERING_FIGS_DIR,
-    df,
+    df_gated,
     manifold_embeddings,
     plt,
     scatter_panel,
@@ -3589,7 +3673,7 @@ def _(
     for _ax, _name in zip(_axes, _names):
         scatter_panel(
             _ax, manifold_embeddings[_name][:, 0], manifold_embeddings[_name][:, 1],
-            df[CONFIG.treatment_col].astype(str).tolist(), _name.upper(),
+            df_gated[CONFIG.treatment_col].astype(str).tolist(), _name.upper(),
         )
     _fig.suptitle("Manifold embeddings colored by treatment", fontweight="bold")
     _fig.tight_layout()
@@ -3601,14 +3685,14 @@ def _(
 
 
 @app.cell
-def _(CONFIG, GRAPH_CLUSTERING_FIGS_DIR, X, cosine_similarity, df, pd, plt):
+def _(CONFIG, GRAPH_CLUSTERING_FIGS_DIR, X_gated, cosine_similarity, df_gated, pd, plt):
     # Treatment-level consensus profiles: if wells within a treatment
     # average out to well-separated points, that supports discrete clusters;
     # if consensus profiles instead grade smoothly into each other (or sit at
     # opposite poles of a shared axis), that supports a continuum instead --
     # a shared biological continuum rather than unrelated discrete groups.
-    _pca_df = pd.DataFrame(X, columns=[f"pc{i}" for i in range(X.shape[1])])
-    _pca_df[CONFIG.treatment_col] = df[CONFIG.treatment_col].astype(str).to_numpy()
+    _pca_df = pd.DataFrame(X_gated, columns=[f"pc{i}" for i in range(X_gated.shape[1])])
+    _pca_df[CONFIG.treatment_col] = df_gated[CONFIG.treatment_col].astype(str).to_numpy()
     _consensus = _pca_df.groupby(CONFIG.treatment_col).mean()
     consensus_similarity_df = pd.DataFrame(
         cosine_similarity(_consensus.to_numpy()), index=_consensus.index, columns=_consensus.index,
@@ -3758,7 +3842,7 @@ def _(
     GRAPH_CLUSTERING_RESULTS_DIR,
     INPUT_PARQUET,
     REPO_ROOT,
-    X,
+    X_gated,
     best_k_kmeans,
     best_spectral_ari_at_k6,
     best_spectral_method_at_k6,
@@ -3787,7 +3871,7 @@ def _(
         "experiment_id": CONFIG.experiment_id,
         "timestamp": datetime.datetime.now().isoformat(),
         "git_hash": _git_hash,
-        "n_wells": int(X.shape[0]),
+        "n_wells": int(X_gated.shape[0]),
         "best_k_kmeans": best_k_kmeans,
         "kmeans_ari_at_k6": kmeans_ari_at_k6,
         "best_spectral_method_at_k6": best_spectral_method_at_k6,
@@ -3838,8 +3922,9 @@ def _(
     RUN_EXPLORATORY_EXTENSIONS,
     SPACE_DIRECTORIES,
     X_pca,
+    activity_gate,
     datetime,
-    df,
+    df_gated,
     feat_cols,
     json,
     recommendation,
@@ -3867,8 +3952,9 @@ def _(
         "experiment_id": CONFIG.experiment_id,
         "timestamp": datetime.datetime.now().isoformat(),
         "git_hash": _git_hash,
-        "n_wells": int(df.shape[0]),
+        "n_wells": int(df_gated.shape[0]),
         "n_cellprofiler_features": int(len(feat_cols)),
+        "activity_gate": activity_gate.record,
         "feature_scaling": FEATURE_SCALING,
         "latent_dimensions": int(X_pca.shape[1]),
         "run_analysis_spaces": RUN_ANALYSIS_SPACES,
@@ -3890,7 +3976,7 @@ def _(
             notebook="04_phenotypic_profiling.py",
             experiment_id=CONFIG.experiment_id,
             repo_root=REPO_ROOT,
-            dependencies=[INPUT_PARQUET],
+            dependencies=[INPUT_PARQUET, *activity_gate.files],
             outputs=_output_files,
         )
         _payload_text = _provenance_json(payload)
@@ -3951,14 +4037,14 @@ def _(
     SPACE_DIRECTORIES,
     analysis_results,
     comparison_df,
-    df,
+    df_gated,
 ):
     _integrity_errors = []
 
     for _space_name in RUN_ANALYSIS_SPACES:
         _summary = analysis_results[_space_name]["summary"]
-        if _summary["n_wells"] != len(df):
-            _integrity_errors.append(f"Space '{_space_name}': summary n_wells does not match df row count.")
+        if _summary["n_wells"] != len(df_gated):
+            _integrity_errors.append(f"Space '{_space_name}': summary n_wells does not match the number of modelled wells.")
         _required_files = ["analysis_summary.csv", "multivariate_qc.csv", "provenance.json"]
         for _filename in _required_files:
             _path = SPACE_DIRECTORIES[_space_name]["results"] / _filename
@@ -3981,7 +4067,7 @@ def _(
     print("═" * 72)
     print("NB04 INTEGRITY CHECKS PASSED")
     print("═" * 72)
-    print(f"  Wells profiled          : {len(df):,}")
+    print(f"  Wells profiled          : {len(df_gated):,}")
     print(f"  Spaces run              : {', '.join(RUN_ANALYSIS_SPACES)}")
     print("✓ All final integrity checks passed")
     return

@@ -22,7 +22,8 @@ def _(mo):
     # 06 — Single-Cell Analysis
 
     **Pipeline step:** 6 of 6
-    **Input:** `single_cell_ready.parquet` (declared NB02 output — annotated, QC-cleaned, pre-aggregation)
+    **Input:** `single_cell_ready.parquet` (declared NB02 output — annotated, QC-cleaned, pre-aggregation);
+    `activity.parquet` and `go_nogo.json` (from NB03)
     **Output:** Single-cell PCA/UMAP/clustering figures, LightGBM classification report, SHAP CSVs
 
     > **Memory note:** this notebook can load hundreds of thousands of
@@ -145,6 +146,7 @@ def _(Path, print):
         raise FileNotFoundError(f"hca_pipeline package directory not found: {_pipelines_dir / 'hca_pipeline'}")
     sys.path.insert(0, str(_pipelines_dir))
 
+    from hca_pipeline.activity import load_activity_gate
     from hca_pipeline.config import ExperimentConfig
     from hca_pipeline.feature_select import infer_feature_cols
     from hca_pipeline.io import write_csv_protected, write_parquet_protected
@@ -173,6 +175,7 @@ def _(Path, print):
         curate_single_cell_features,
         fit_hdbscan,
         infer_feature_cols,
+        load_activity_gate,
         mahal_outliers_within_well,
         save_figure_protected,
         train_lgbm_classifier_with_shap,
@@ -310,7 +313,7 @@ def _(EXPERIMENT_ID, REPO_ROOT, print):
     LDA_LOADINGS_CSV = RESULTS_DIR / "lda_loadings.csv"
     SHAP_SUMMARY_CSV = RESULTS_DIR / "shap_summary.csv"
     CLF_REPORT_CSV = RESULTS_DIR / "lgbm_classification_report.csv"
-    GO_NOGO_REPORT = RESULTS_DIR / "quality_metrics" / "quality_metrics_report.md"
+    PER_WELL_PARQUET = PROFILES_OUT_DIR / "per_well_features_selected.parquet"
 
     if not INPUT_PARQUET.exists():
         raise FileNotFoundError(f"Input not found: {INPUT_PARQUET}\nRun NB02 first.")
@@ -319,9 +322,9 @@ def _(EXPERIMENT_ID, REPO_ROOT, print):
     return (
         CLF_REPORT_CSV,
         FIGS_DIR,
-        GO_NOGO_REPORT,
         INPUT_PARQUET,
         LDA_LOADINGS_CSV,
+        PER_WELL_PARQUET,
         RESULTS_DIR,
         SHAP_SUMMARY_CSV,
     )
@@ -336,21 +339,11 @@ def _(mo):
 
 
 @app.cell
-def _(CONFIG, GO_NOGO_REPORT, INPUT_PARQUET, pd, print):
+def _(CONFIG, INPUT_PARQUET, pd, print):
     df_sc = pd.read_parquet(INPUT_PARQUET)
     df_sc = df_sc.loc[:, ~df_sc.columns.str.contains("ImageNumber|ObjectNumber")]
 
     RESOLVED_CONFIG = CONFIG.resolve_columns(df_sc)
-
-    if GO_NOGO_REPORT.exists():
-        print("── NB03 Go/No-Go quality gate ──")
-        report_text = GO_NOGO_REPORT.read_text()
-        if "NO-GO" in report_text.upper():
-            print("  ⚠️  NB03 returned NO-GO. Single-cell analysis may be unreliable.")
-        else:
-            print("  ✓  NB03 quality gate passed (or not NO-GO).")
-    else:
-        print("  ℹ️  NB03 Go/No-Go report not found yet.")
 
     feat_cols_raw = infer_feature_cols(df_sc)
     if len(df_sc) < 3:
@@ -479,6 +472,83 @@ def _(
 @app.cell
 def _(mo):
     mo.md(r"""
+    ## Activity gate (from NB03)
+
+    **What:** from Section 4 on, only cells of the **active** conditions of NB03 (activity mAP
+    against the negative controls, q < 0.05) and of the negative controls are analysed.
+    SC-14 to SC-16 above use every cell. Inactive and not-testable conditions are listed below
+    and in `results/activity_gate_nb07.csv`. The NB03 Go/No-Go decision is shown here.
+
+    **Reason:** a classifier or a clustering cannot learn a phenotype that the wells do not show;
+    inactive conditions mostly add noise and control-like classes.
+
+    **Assumptions:** filtering to active conditions is a **selection step**: classifier scores and
+    cluster separation of the kept conditions are not independent of it. Activity was tested on
+    **well** profiles, so a response in a small subpopulation of cells can be inactive there. A
+    condition is one treatment at one dose (time points and cell types pooled); the labels used
+    below are treatments, so only their active doses remain.
+    """)
+    return
+
+
+@app.cell
+def _(mo):
+    include_all_input = mo.ui.checkbox(
+        value=False, label="Include all conditions (also inactive and not testable)"
+    )
+    include_all_input
+    return (include_all_input,)
+
+
+@app.cell
+def _(
+    CONFIG,
+    PER_WELL_PARQUET,
+    RESOLVED_CONFIG,
+    RESULTS_DIR,
+    df_sc_clean,
+    include_all_input,
+    load_activity_gate,
+    mo,
+    write_csv_protected,
+):
+    _negcon_values = {str(v).lower() for v in RESOLVED_CONFIG.negcon_values}
+    activity_gate = load_activity_gate(
+        RESULTS_DIR / "quality_metrics", PER_WELL_PARQUET, df_sc_clean,
+        df_sc_clean[RESOLVED_CONFIG.control_type_col].astype(str).str.lower().isin(_negcon_values),
+        treatment_col=RESOLVED_CONFIG.treatment_col, dose_col=RESOLVED_CONFIG.concentration_col,
+        include_all=include_all_input.value,
+    )
+    _path = RESULTS_DIR / "activity_gate_nb07.csv"
+    write_csv_protected(activity_gate.conditions, _path, overwrite=CONFIG.overwrite_existing_outputs)
+    mo.vstack([
+        mo.callout(mo.md(activity_gate.message), kind=activity_gate.kind),
+        mo.md(f"### Inactive and not-testable conditions\n\nStatus of every condition: `{_path}`"),
+        activity_gate.not_active,
+    ])
+    return (activity_gate,)
+
+
+@app.cell
+def _(activity_gate, df_sc_clean, mo, print):
+    mo.stop(
+        activity_gate.n_included == 0,
+        mo.callout(
+            mo.md(
+                "**Sections 4 onwards skipped: there is no condition to analyse.** Turn on "
+                "'Include all conditions' above to analyse the inactive ones."
+            ),
+            kind="warn",
+        ),
+    )
+    df_sc_gated = df_sc_clean[activity_gate.keep].copy()
+    print(f"Cells analysed after the activity gate: {len(df_sc_gated):,} of {len(df_sc_clean):,}")
+    return (df_sc_gated,)
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
     ## 4 — Feature curation and balanced sampling
 
     One canonical curation pass (identifier removal → low-variance
@@ -490,8 +560,8 @@ def _(mo):
 
 
 @app.cell
-def _(curate_single_cell_features, df_sc_clean, feat_cols_raw, print):
-    X_sc_full, feature_cols_model, curation_summary = curate_single_cell_features(df_sc_clean, feat_cols_raw)
+def _(curate_single_cell_features, df_sc_gated, feat_cols_raw, print):
+    X_sc_full, feature_cols_model, curation_summary = curate_single_cell_features(df_sc_gated, feat_cols_raw)
     print("── Feature curation ──")
     for _key, _value in curation_summary.items():
         print(f"  {_key}: {_value}")
@@ -504,12 +574,12 @@ def _(
     RANDOM_STATE,
     X_sc_full,
     balanced_sample,
-    df_sc_clean,
+    df_sc_gated,
     n_cells_per_treatment_input,
     print,
 ):
     df_sampled, X_sampled = balanced_sample(
-        df_sc_clean, X_sc_full, RESOLVED_CONFIG.treatment_col,
+        df_sc_gated, X_sc_full, RESOLVED_CONFIG.treatment_col,
         int(n_cells_per_treatment_input.value), random_state=RANDOM_STATE,
     )
     print(f"  Balanced sample: {X_sampled.shape[0]:,} cells × {X_sampled.shape[1]} features")
@@ -1075,6 +1145,7 @@ def _(
     REPO_ROOT,
     RESULTS_DIR,
     SHAP_SUMMARY_CSV,
+    activity_gate,
     df_clustered,
     df_sc,
     df_sc_clean,
@@ -1115,6 +1186,7 @@ def _(
             "channels": CONFIG.channels,
             "random_state": RANDOM_STATE,
             "analysis_mode": CONFIG.analysis_mode,
+            "activity_gate": activity_gate.record,
             "included_plates": CONFIG.included_plates,
             "overwrite_existing_outputs": CONFIG.overwrite_existing_outputs,
         },
@@ -1133,7 +1205,7 @@ def _(
         notebook="06_single_cell_analysis.py",
         experiment_id=EXPERIMENT_ID,
         repo_root=REPO_ROOT,
-        dependencies=[INPUT_PARQUET],
+        dependencies=[INPUT_PARQUET, *activity_gate.files],
         outputs=[
             RESULTS_DIR / "single_cell_umap_coordinates.parquet",
             CLF_REPORT_CSV,

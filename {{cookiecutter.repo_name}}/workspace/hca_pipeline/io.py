@@ -420,3 +420,10 @@ def write_summary_table_protected(df: pd.DataFrame, path: Path, *, overwrite: bo
     return _write_protected(
         path, lambda p: df.to_csv(p, index=False), _same_summary, overwrite=overwrite
     )
+
+
+def write_text_protected(text: str, path: Path, *, overwrite: bool) -> str:
+    """Write a small text file (UTF-8). Same rule and return values as :func:`write_csv_protected`."""
+    return _write_protected(
+        path, lambda p: p.write_text(text, encoding="utf-8"), _same_csv, overwrite=overwrite
+    )

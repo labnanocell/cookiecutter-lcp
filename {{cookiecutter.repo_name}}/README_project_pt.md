@@ -95,6 +95,24 @@ comando é recomendado porque evita estruturas incompletas.
 
 ---
 
+## 🚦 Somente condições ativas
+
+O `03_quality_metrics.py` salva quais condições (tratamento + dose) diferem dos
+controles negativos (`activity.parquet`) e a decisão Go/No-Go (`go_nogo.json`),
+em `workspace/analysis/<EXPERIMENT_ID>/results/quality_metrics/`.
+Os notebooks `05_`, `06_` e `07_` mostram a decisão e analisam as condições
+**ativas** e os controles negativos. As demais são listadas como *inactive*
+(inativa) ou *not testable* (não testável). Ative **Include all conditions** para
+analisar tudo.
+
+Rode o NB03 de novo depois de cada execução do NB02. Sem arquivos atuais do NB03,
+os notebooks analisam todas as condições e mostram um aviso. Escolher condições
+ativas é uma etapa de seleção; por isso, as estatísticas posteriores sobre elas
+não são independentes dessa escolha. Detalhes:
+[`workspace/PIPELINE.md`](workspace/PIPELINE.md#activity-gate).
+
+---
+
 ## 🧩 Ferramentas principais
 
 ### CellProfiler no Windows

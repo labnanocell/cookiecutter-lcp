@@ -37,10 +37,10 @@ of those notebooks as a substitute for actually reviewing them.
 | 1 | `01_data_qc.py` | `outputs/parquet/*.parquet` (from `00_convert_to_parquet.py`); optional raw images | `results/data_qc/excluded_sites.csv`, `excluded_cells.parquet`, `site_qc.csv`, `cell_qc.parquet`, DNA-content tables, `figures/data_qc/*.pdf`, `*.png` | Flags only: image QC (blur, saturation per site and channel), single-cell QC with coSMicQC, DNA-content (G1/G2) check; montages and cell crops for review — see [Data QC (NB00)](#data-qc-nb00) |
 | 1 of 6 | `01_samples_retrieval.py` | NB00 Parquet files in `outputs/parquet/` (fallback for legacy experiments: SQLite or single-cell CSV in `backend/`); optional NB00 `site_qc.csv` and `cell_qc.parquet` (and the image-quality extra's `excluded_sites.csv`) | `single_cell_profiles_qc.parquet` (+ `Metadata_image_qc`, `Metadata_profile_qc`) | Read/consolidate all discovered plates, label every cell pass/fail from NB00 (and the image-quality extra) and remove the failing cells (checkboxes), select the analysis plate scope, check required-reference coverage, structural sanity checks (SC-01→SC-05) |
 | 2 of 6 | `02_aggregate_normalize_featureselect.py` | `single_cell_profiles_qc.parquet` | `per_well_features_selected.parquet` | Filter to NB01's selected plate scope, annotate with platemap, aggregate to well-level, mad_robustize normalization, feature selection (SC-06→SC-10) |
-| 3 of 6 | `03_quality_metrics.py` | `per_well_features_selected.parquet` | `results/quality_metrics/*.csv`, `figures/quality_metrics/*.png` | Activity mAP vs controls, cross-plate replicate mAP, dose trend, Percent Replicating (secondary), Go/No-Go decision (SC-18→SC-22) — runs **before** biological interpretation, so profiling/fingerprints/single-cell analysis only happen on data whose controls already passed |
-| 4 of 6 | `04_phenotypic_profiling.py` | `per_well_features_selected.parquet` | LDA/PCA/UMAP figures, models, CSVs | PCA, UMAP, LDA with leave-one-plate-out CV, Cohen's d, KMeans clustering, uncorrected-vs-Harmony comparison (SC-11→SC-13) |
-| 5 of 6 | `05_phenotypic_fingerprints.py` | `per_well_features_selected.parquet` | `results/phenotypic_fingerprints/*`, `figures/phenotypic_fingerprints/*` | Feature taxonomy, per-condition Cohen's d fingerprints, heatmaps/radar plots — dose-optional |
-| 6 of 6 | `06_single_cell_analysis.py` | `single_cell_ready.parquet` (NB02 cache) | SHAP CSVs, classification report, single-cell figures | Single-cell PCA/UMAP, HDBSCAN + KMeans clustering, LightGBM + SHAP, Mahalanobis distance (SC-14→SC-17) |
+| 3 of 6 | `03_quality_metrics.py` | `per_well_features_selected.parquet` | `results/quality_metrics/*.csv`, `activity.parquet`, `go_nogo.json`, `figures/quality_metrics/*.png` | Activity mAP vs controls, cross-plate replicate mAP, dose trend, Percent Replicating (secondary), Go/No-Go decision (SC-18→SC-22) — runs **before** biological interpretation, so profiling/fingerprints/single-cell analysis only happen on data whose controls already passed |
+| 4 of 6 | `04_phenotypic_profiling.py` | `per_well_features_selected.parquet`, NB03 [activity files](#activity-gate) | LDA/PCA/UMAP figures, models, CSVs, `results/activity_gate_nb05.csv` | PCA, UMAP, LDA with leave-one-plate-out CV, Cohen's d, KMeans clustering, uncorrected-vs-Harmony comparison (SC-11→SC-13) |
+| 5 of 6 | `05_phenotypic_fingerprints.py` | `per_well_features_selected.parquet`, NB03 [activity files](#activity-gate) | `results/phenotypic_fingerprints/*` (with `tables/activity_gate_nb06.csv`), `figures/phenotypic_fingerprints/*` | Feature taxonomy, per-condition Cohen's d fingerprints, heatmaps/radar plots — dose-optional |
+| 6 of 6 | `06_single_cell_analysis.py` | `single_cell_ready.parquet` (NB02 cache), NB03 [activity files](#activity-gate) | SHAP CSVs, classification report, single-cell figures, `results/activity_gate_nb07.csv` | Single-cell PCA/UMAP, HDBSCAN + KMeans clustering, LightGBM + SHAP, Mahalanobis distance (SC-14→SC-17) |
 
 ### Project-specific extras
 
@@ -100,7 +100,46 @@ one well cannot be tested. The *pseudo-treatment* is a seeded random half of the
 of each plate, tested against the other half. It should not be active. A pass is weak evidence: with 6 or
 more control wells a random half is very rarely called active (with 4, in about 1 run in 5, by chance).
 
-**NB06 reads NB03's Go/No-Go report** and warns if the experiment received NO-GO.
+## Activity gate
+
+**What.** `03_quality_metrics.py` writes two files to `results/quality_metrics/`:
+
+| File | Holds |
+|---|---|
+| `activity.parquet` | One row per condition: `condition`, `treatment`, `dose`, `n_wells`, `n_plates`, `mAP`, `q_value`, `active` |
+| `go_nogo.json` | The decision, rationale and failed checks, the columns that define a condition, and the SHA-256 of the NB02 profile that NB03 read |
+
+`05_phenotypic_profiling.py`, `06_phenotypic_fingerprints.py` and `07_single_cell_analysis.py` read both
+(`hca_pipeline/activity.py`), show the decision, and by default analyse the **active** conditions only.
+Negative-control wells are always kept as the reference. Technical QC (Sections 1–5 of `05_`, SC-14 to
+SC-16 of `07_`) still uses all wells or cells.
+
+**Reason.** The shape of a profile that is not different from the controls is mostly noise, so comparing,
+classifying or clustering it can mislead.
+
+**Assumptions and limits.**
+
+- Filtering to active conditions is a **selection step**. Later statistics on the kept conditions (LDA or
+  classifier accuracy, silhouette, clustering, effect sizes) are not independent of it.
+- A condition is one treatment at one dose. Time points and cell types are pooled in it.
+- Activity is tested on well profiles. A response in a small group of cells can be missed.
+
+Each of the three notebooks has a switch, **Include all conditions**, prints how many conditions were
+included and left out, and lists the others with a status:
+
+| Status | Meaning |
+|---|---|
+| inactive | Tested; q ≥ 0.05 |
+| not testable | Fewer than two wells, so there is no mAP. This is not evidence of no effect |
+| not in NB03 results | The condition is in this table but NB03 did not test it |
+| unknown | The gate is off (next paragraph) |
+
+If the NB03 files are missing, cannot be read, or were made from another NB02 profile (NB02 ran again but
+NB03 did not), the gate is **off**: every condition is analysed, a warning is shown and the decision is
+reported as unknown. If no condition is active, the notebook says so and stops before the analysis sections.
+
+The gate changes the results of these notebooks. After you rerun NB03 or use the switch, turn on
+**Overwrite existing outputs** (see [Overwriting outputs](#overwriting-outputs)).
 
 ## Quality Metrics Reference
 
@@ -456,6 +495,7 @@ file) imported by every notebook:
 | `taxonomy.py` | Canonical CellProfiler feature-family/compartment/channel/biological-signature classifier (channels/prefixes are parameters, not hardcoded) |
 | `stats.py` | Cohen's d, PERMANOVA/PERMDISP, fingerprint-matrix aggregation |
 | `metrics_qc.py` | From-scratch and `copairs`-based PR/PM/mAP, the Go/No-Go dashboard |
+| `activity.py` | The [activity gate](#activity-gate): files written by NB03 and read by NB05–NB07 |
 | `modelling.py` | Reusable PCA/UMAP/LDA/KMeans "run one modelling space" runner, balanced sampling |
 | `single_cell.py` | Mahalanobis within-well outlier QC, single-cell feature curation, HDBSCAN helpers, LightGBM+SHAP classifier |
 | `plotting.py` | Generic heatmap/radar/scatter plotting helpers |
@@ -545,7 +585,7 @@ recur across different students' submissions in different amounts; run
 │   │   │   ├── data_qc/               # NB00 (exclusion lists read by NB01)
 │   │   │   ├── image_quality/         # optional image-quality extra
 │   │   │   ├── cv_summary.csv         # NB02
-│   │   │   ├── quality_metrics/       # NB03
+│   │   │   ├── quality_metrics/       # NB03 (with activity.parquet, go_nogo.json)
 │   │   │   ├── lda_*.csv              # NB04
 │   │   │   ├── phenotypic_fingerprints/ # NB05
 │   │   │   └── recovery_axis/         # optional recovery-axis extra

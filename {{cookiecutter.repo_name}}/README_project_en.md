@@ -69,6 +69,22 @@ copy from it into your new experiment folder and adapt.
 
 ---
 
+## 🚦 Active conditions only
+
+`03_quality_metrics.py` saves which conditions (treatment + dose) differ from the
+negative controls (`activity.parquet`) and the Go/No-Go decision (`go_nogo.json`),
+in `workspace/analysis/<EXPERIMENT_ID>/results/quality_metrics/`.
+Notebooks `05_`, `06_` and `07_` show the decision and analyse the **active**
+conditions and the negative controls. They list the others as *inactive* or
+*not testable*. Turn on **Include all conditions** to analyse everything.
+
+Run NB03 again after every NB02 run. Without current NB03 files, the notebooks
+analyse all conditions and show a warning. Choosing active conditions is a
+selection step, so later statistics on them are not independent of it. Details:
+[`workspace/PIPELINE.md`](workspace/PIPELINE.md#activity-gate).
+
+---
+
 ## 🧩 Main tools and libraries
 
 ### CellProfiler on Windows

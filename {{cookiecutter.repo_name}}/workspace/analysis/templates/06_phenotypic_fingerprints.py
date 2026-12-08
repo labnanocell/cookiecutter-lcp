@@ -72,11 +72,18 @@ def _(mo):
     Negative-control wells define the reference phenotype used in every
     Cohen's *d* comparison, so they are intentionally absent from fingerprint
     heatmap columns. Positive controls are analyzed like other non-negative
-    conditions and should appear. The notebook validates and displays this
-    inventory before calculating effects.
+    conditions and should appear if they pass the activity gate. The notebook
+    validates and displays this inventory before calculating effects.
+
+    ## Inputs
+
+    The NB02 per-well profile, plus `activity.parquet` and `go_nogo.json` from
+    NB03. By default only active conditions get a fingerprint (see **Activity
+    gate** below).
 
     ## Main outputs
 
+    - activity-gate table (status of every condition);
     - per-feature effect-size table;
     - feature taxonomy and taxonomy-coverage diagnostics;
     - fingerprint matrices (CSV) for 6 grouping levels × 4 metrics;
@@ -156,6 +163,7 @@ def _(Path, print):
         raise FileNotFoundError(f"hca_pipeline package directory not found: {_pipelines_dir / 'hca_pipeline'}")
     sys.path.insert(0, str(_pipelines_dir))
 
+    from hca_pipeline.activity import load_activity_gate
     from hca_pipeline.config import ExperimentConfig
     from hca_pipeline.feature_select import infer_feature_cols
     from hca_pipeline.io import write_csv_protected, write_summary_table_protected
@@ -180,6 +188,7 @@ def _(Path, print):
         calculate_global_effects,
         calculate_within_plate_effects,
         infer_feature_cols,
+        load_activity_gate,
         plot_condition_radar_grid,
         plot_dose_overlay_radars,
         plot_fingerprint_heatmap,
@@ -535,15 +544,51 @@ def _(mo):
 
 
 @app.cell
+def _(mo):
+    mo.md(r"""
+    ### Activity gate (from NB03)
+
+    **What:** fingerprints are calculated for the **active** conditions of NB03 (activity mAP
+    against the negative controls, q < 0.05). Negative controls stay the reference. Inactive and
+    not-testable conditions are listed below and in `tables/activity_gate_nb06.csv`.
+
+    **Reason:** a profile that is not different from the controls still gives non-zero effect
+    sizes, and its fingerprint shape is mostly noise.
+
+    **Assumptions:** filtering to active conditions is a **selection step**: effect sizes of the
+    kept conditions are not independent of it. A condition is one treatment at one dose, with
+    time points and cell types pooled. Without current NB03 results every condition is analysed
+    and a warning is shown.
+    """)
+    return
+
+
+@app.cell
+def _(mo):
+    include_all_input = mo.ui.checkbox(
+        value=False, label="Include all conditions (also inactive and not testable)"
+    )
+    include_all_input
+    return (include_all_input,)
+
+
+@app.cell
 def _(
     CONC_COL,
     CONFIG,
     CONTROL_COL,
     HAS_DOSE_AXIS,
+    INPUT_PARQUET,
+    RESULTS_DIR,
+    TABLES_DIR,
     TREATMENT_COL,
     df_loaded,
+    include_all_input,
+    load_activity_gate,
+    mo,
     np,
     print,
+    write_csv_protected,
 ):
     def format_concentration(value) -> str:
         """Format concentration values consistently for labels."""
@@ -585,9 +630,22 @@ def _(
         )
     positive_control_mask = df[CONTROL_COL].astype(str).str.lower().isin(_poscon_values_lower)
 
+    activity_gate = load_activity_gate(
+        RESULTS_DIR.parent / "quality_metrics", INPUT_PARQUET, df, negative_control_mask,
+        treatment_col=TREATMENT_COL, dose_col=CONC_COL if HAS_DOSE_AXIS else None,
+        include_all=include_all_input.value,
+    )
+    _gate_path = TABLES_DIR / "activity_gate_nb06.csv"
+    write_csv_protected(activity_gate.conditions, _gate_path, overwrite=CONFIG.overwrite_existing_outputs)
+    _gate_panel = mo.vstack([
+        mo.callout(mo.md(activity_gate.message), kind=activity_gate.kind),
+        mo.md(f"### Inactive and not-testable conditions\n\nStatus of every condition: `{_gate_path}`"),
+        activity_gate.not_active,
+    ])
+
     condition_table = (
         df.loc[
-            ~negative_control_mask,
+            ~negative_control_mask & activity_gate.keep,
             [TREATMENT_COL, CONDITION_CONC_COL, "Metadata_Concentration_Label", "Metadata_Condition"],
         ]
         .drop_duplicates()
@@ -604,6 +662,7 @@ def _(
             f"{sorted(df[CONTROL_COL].astype(str).unique())}. Correct the platemap/configuration "
             "before calculating Cohen's d."
         )
+    mo.stop(not condition_order and activity_gate.n_left_out > 0, _gate_panel)
     if not condition_order:
         raise ValueError(
             "Fingerprint reference check failed: no non-negative-control conditions remain. "
@@ -625,12 +684,15 @@ def _(
         )
     print(
         "PASS — Fingerprint reference check: negative controls define the Cohen's d "
-        "reference and therefore do not appear as heatmap columns. Positive controls remain visible."
+        "reference and therefore do not appear as heatmap columns. Positive controls remain visible "
+        "when they pass the activity gate."
     )
 
-    condition_table
+    mo.output.append(_gate_panel)
+    mo.output.append(condition_table)
     return (
         CONDITION_CONC_COL,
+        activity_gate,
         condition_order,
         condition_table,
         df,
@@ -1368,6 +1430,7 @@ def _(
     RESULTS_DIR,
     Sequence,
     TOP_FEATURES_PER_CONDITION,
+    activity_gate,
     condition_order,
     datetime,
     df,
@@ -1419,6 +1482,7 @@ def _(
             "top_features_per_condition": TOP_FEATURES_PER_CONDITION,
             "special_treatments": list(special_treatments_input.value),
             "has_dose_axis": bool(HAS_DOSE_AXIS),
+            "activity_gate": activity_gate.record,
             "plate_column": CONFIG_RESOLVED.plate_col,
             "well_column": CONFIG_RESOLVED.well_col,
             "treatment_column": CONFIG_RESOLVED.treatment_col,
@@ -1457,7 +1521,7 @@ def _(
         notebook="05_phenotypic_fingerprints.py",
         experiment_id=EXPERIMENT_ID,
         repo_root=REPO_ROOT,
-        dependencies=[INPUT_PARQUET],
+        dependencies=[INPUT_PARQUET, *activity_gate.files],
         outputs=_declared_outputs,
     )
     PROVENANCE_DIR.mkdir(parents=True, exist_ok=True)

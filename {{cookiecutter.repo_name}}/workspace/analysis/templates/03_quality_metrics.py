@@ -31,7 +31,8 @@ def _(mo):
 
     **Input:** `per_well_features_selected.parquet` (from NB02)
     **Outputs:** `results/quality_metrics/*.csv`, `figures/quality_metrics/*.png`,
-    `quality_metrics_report.md`, `provenance.json`
+    `quality_metrics_report.md`, `activity.parquet` and `go_nogo.json` (read by
+    NB05–NB07), `provenance.json`
 
     ---
 
@@ -150,6 +151,7 @@ def _(Path, mo, print):
         raise FileNotFoundError(f"hca_pipeline package directory not found: {_pipelines_dir / 'hca_pipeline'}")
     sys.path.insert(0, str(_pipelines_dir))
 
+    from hca_pipeline.activity import write_activity_outputs
     from hca_pipeline.config import ExperimentConfig
     from hca_pipeline.feature_select import infer_feature_cols
     from hca_pipeline.io import write_csv_protected, write_summary_table_protected
@@ -190,6 +192,7 @@ def _(Path, mo, print):
         run_per_plate_qc,
         run_time_course,
         run_treatment_vs_control,
+        write_activity_outputs,
         write_summary_table_protected,
     )
 
@@ -1603,6 +1606,51 @@ def _(CONFIG, EXPERIMENT_ID, RESULTS_DIR, dashboard, mo, print):
 @app.cell
 def _(mo):
     mo.md(r"""
+    ### Handoff to NB05–NB07: activity gate
+
+    **What:** `activity.parquet` has one row per condition (`condition`, `treatment`, `dose`,
+    `n_wells`, `n_plates`, `mAP`, `q_value`, `active`). `go_nogo.json` has the decision, the
+    names of the failed checks, and a hash of the profile used here. NB05, NB06 and NB07 read
+    both and analyse the active conditions (`q_value` < 0.05) unless you ask for all.
+
+    **Reason:** the shape of a profile that is not different from the negative controls is
+    mostly noise, so comparing or clustering it can mislead.
+
+    **Assumptions:** a condition is one treatment at one dose; time points and cell types are
+    pooled in it. A condition with fewer than two wells has no mAP and is *not testable*, which
+    is not the same as inactive. Run NB03 again after every NB02 run.
+    """)
+    return
+
+
+@app.cell
+def _(CONFIG, INPUT_PATH, RESULTS_DIR, dashboard, mo, print, tvc_result, write_activity_outputs):
+    try:
+        _statuses = write_activity_outputs(
+            tvc_result["results"], dashboard, qc_dir=RESULTS_DIR, profile_path=INPUT_PATH,
+            treatment_col=CONFIG.treatment_col, dose_col=CONFIG.concentration_col,
+            overwrite=CONFIG.overwrite_existing_outputs,
+        )
+    except FileExistsError as _error:
+        mo.stop(
+            True,
+            mo.callout(
+                mo.md(
+                    "**A protected NB03 file for NB05–NB07 differs from the current result.**\n\n"
+                    f"`{_error}`\n\nIf replacement is intentional, enable **Overwrite existing "
+                    "outputs** under Advanced settings."
+                ),
+                kind="danger",
+            ),
+        )
+    for _name, _status in _statuses.items():
+        print(f"  {_name}: {_status}")
+    return
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
     ## 11 — Provenance
     """)
     return
@@ -1657,6 +1705,8 @@ def _(
         RESULTS_DIR / "section9_dashboard_checks.csv",
         RESULTS_DIR / "app_a_per_plate_map.csv",
         RESULTS_DIR / "app_d_treatment_vs_control.csv",
+        RESULTS_DIR / "activity.parquet",
+        RESULTS_DIR / "go_nogo.json",
     ]
     provenance = canonicalize_provenance(
         _legacy_provenance,
