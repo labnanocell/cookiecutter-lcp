@@ -259,8 +259,40 @@ the check writes a temporary copy next to the file, so it needs free disk space.
 
 The rule does not cover every file. Many figures, saved models and provenance files are
 kept without any comparison, so they can be older than the tables. Some figures are always
-written again. NB00 keeps an existing converted Parquet file, and NB02 reuses its
-checkpoints when **Reuse on-disk checkpoints** is on.
+written again. NB00 keeps an existing converted Parquet file. NB02 has its own rule for
+its checkpoints (below).
+
+### NB02 checkpoints
+
+NB02 saves the result of each expensive step and, next to it, a `<name>.settings.json`
+file with the settings and the file hashes (SHA-256) that produced it. With **Reuse
+on-disk checkpoints** on, a checkpoint is reused only when these are unchanged.
+Otherwise NB02 computes the step again and prints the reason.
+
+| Checkpoint | Computed again when one of these changes |
+|---|---|
+| `single_cell_annotated` | the input file, the included plates, the plate column, a platemap layout |
+| `single_cell_ready` | all of the above, and the manual well exclusions |
+| `per_well_aggregated` | all of the above, and the well, control-type, treatment, dose or time column |
+| `per_well_normalized` | all of the above, and the negative-control values, the normalization control, and the missing-value, MAD and magnitude thresholds |
+| `per_well_features_selected` | all of the above, and the feature-selection operations |
+
+- A missing or unreadable settings file, or a checkpoint whose size changed after it was
+  written, also means: compute again. A run that stops while it writes a file leaves no
+  settings file for it.
+- QC options of earlier notebooks act through the input file: if they change it, every
+  checkpoint is computed again.
+- NB02 does **not save the well exclusions, the normalization control or the
+  thresholds** between sessions. Enter them again in a new session. Otherwise NB02
+  computes the checkpoints with the default values, so excluded wells come back.
+- Changes to the pipeline code or to library versions are not detected. After an update,
+  turn **Reuse on-disk checkpoints** off for one run.
+- `per_well_features_selected.parquet` is also a result table: when the new content
+  differs, it is replaced only as the overwrite rule above allows (or when its set of
+  plates changes). The other checkpoints, including `single_cell_ready.parquet`, are
+  replaced without asking. If NB02 stops on a protected table, they are already new while
+  the final profile and summary tables are still old. Turn the checkbox on and run NB02
+  again before you run later notebooks.
 
 ### Saving an HTML + PDF analysis record
 
@@ -368,8 +400,7 @@ and `analysis_mode` to the experiment config. An empty `included_plates` list
 remains backward-compatible and means “use every discovered plate.” NB01's
 single-cell parquet deliberately retains every plate, preserving the raw
 analytical asset; NB02 applies the scope before annotation and aggregation,
-and invalidates an existing checkpoint whenever its plate set differs from
-the selection. This makes it possible to inspect one or two early plates—or
+and computes its checkpoints again when the selection changes. This makes it possible to inspect one or two early plates—or
 temporarily exclude a plate with a missing control—without deleting data.
 
 Use `analysis_mode: "preliminary"` for incomplete acquisitions. NB03 still
@@ -398,7 +429,8 @@ file) imported by every notebook:
 |--------|---------------|
 | `config.py` | `ExperimentConfig`, plate-format table, `validate_configuration`, `find_column` |
 | `io.py` | Repo-root discovery, protected parquet/CSV/table writers (see *Overwriting outputs*), checkpoint resume helpers |
-| `metadata.py` | Core metadata normalization, platemap reading/annotation |
+| `checkpoints.py` | Which settings and inputs make an NB02 checkpoint stale (see *NB02 checkpoints*) |
+| `metadata.py` | Core metadata normalization, platemap reading/annotation, manual well exclusions |
 | `feature_select.py` | Feature-column detection, pycytominer `feature_select` wrapper |
 | `normalize.py` | Missingness filtering/imputation, per-plate `mad_robustize` normalization |
 | `taxonomy.py` | Canonical CellProfiler feature-family/compartment/channel/biological-signature classifier (channels/prefixes are parameters, not hardcoded) |
@@ -512,7 +544,7 @@ recur across different students' submissions in different amounts; run
 │   │   ├── outputs/
 │   │   │   ├── per_well_features_selected.parquet  # NB02 → NB03/NB04/NB05
 │   │   │   ├── single_cell_ready.parquet            # NB02 → NB06/recovery-axis extra
-│   │   │   └── cache/                 # NB02's internal per-stage checkpoints
+│   │   │   └── cache/                 # NB02's internal per-stage checkpoints (+ .settings.json)
 │   └── models/{EXPERIMENT_ID}/outputs/ # NB04 models (.pkl)
 ```
 

@@ -38,9 +38,9 @@ def _(mo):
        and within-group CV/correlation diagnostic.
     7. Saves `cv_summary.csv` for NB04's optional LDA bias check.
 
-    Valid checkpoints may be reused to avoid repeating expensive stages.
-    Every reuse, recomputation, exclusion, warning, and written output is
-    reported explicitly below.
+    A checkpoint is reused only when its settings and inputs are unchanged
+    (see **Checkpoints** below). Every reuse, recomputation, exclusion,
+    warning, and written output is reported explicitly below.
     """)
     return
 
@@ -91,6 +91,11 @@ def _(Path, mo, print):
         raise FileNotFoundError(f"hca_pipeline package directory not found: {_pipelines_dir / 'hca_pipeline'}")
     sys.path.insert(0, str(_pipelines_dir))
 
+    from hca_pipeline.checkpoints import (
+        checkpoint_stale_reason,
+        nb02_checkpoint_settings,
+        writing_checkpoint,
+    )
     from hca_pipeline.config import SUPPORTED_PLATE_FORMATS, ExperimentConfig, validate_configuration
     from hca_pipeline.feature_select import (
         infer_feature_cols,
@@ -114,6 +119,7 @@ def _(Path, mo, print):
         ensure_core_metadata,
         find_wells_missing_from_layout,
         norm_well,
+        parse_well_exclusions,
         read_barcode_platemap,
         read_platemap_layout,
     )
@@ -123,6 +129,7 @@ def _(Path, mo, print):
         drop_near_zero_mad_features,
         normalize_per_plate_mad_robustize,
     )
+    from hca_pipeline.provenance import file_record
 
     mo.callout(
         mo.md(f"### Shared utilities ready\n\n✅ Loaded `hca_pipeline` from `{_pipelines_dir}`."),
@@ -135,16 +142,20 @@ def _(Path, mo, print):
         add_cell_count_metadata,
         annotate_per_plate,
         checkpoint_matches_plate_scope,
+        checkpoint_stale_reason,
         clean_features_before_normalization,
         dedupe_meta,
         drop_extreme_magnitude_features,
         drop_near_zero_mad_features,
         enforce_pascalcase_metadata_columns,
         ensure_core_metadata,
+        file_record,
         find_wells_missing_from_layout,
         infer_feature_cols,
+        nb02_checkpoint_settings,
         norm_well,
         normalize_per_plate_mad_robustize,
+        parse_well_exclusions,
         read_barcode_platemap,
         select_features,
         technical_identifier_columns,
@@ -153,6 +164,7 @@ def _(Path, mo, print):
         write_csv_protected,
         write_parquet_protected,
         write_summary_table_protected,
+        writing_checkpoint,
     )
 
 
@@ -171,8 +183,9 @@ def _(mo):
     results. Existing figures and the provenance file are kept without any comparison.
 
     The rule covers the final profile and the two summary tables. The checkpoints and
-    `single_cell_ready.parquet` follow **Reuse on-disk checkpoints** instead. The final
-    Parquet file is also replaced when its set of plates changes.
+    `single_cell_ready.parquet` are replaced whenever they are recomputed (see
+    **Checkpoints** below). The final Parquet file is also replaced when its set of
+    plates changes.
     """)
     return
 
@@ -384,7 +397,6 @@ def _(EXPERIMENT_ID, REPO_ROOT, mo, print):
 
     SC_ANNOTATED_PARQUET = CACHE_DIR / "single_cell_annotated.parquet"
     SC_READY_PARQUET = PROFILES_OUT_DIR / "single_cell_ready.parquet"
-    LEGACY_SC_READY_PARQUET = CACHE_DIR / "single_cell_ready.parquet"
     PW_AGGREGATED_PARQUET = CACHE_DIR / "per_well_aggregated.parquet"
     PW_NORMALIZED_PARQUET = CACHE_DIR / "per_well_normalized.parquet"
     PW_FEATURES_SELECTED_PARQUET = PROFILES_OUT_DIR / "per_well_features_selected.parquet"
@@ -417,7 +429,6 @@ def _(EXPERIMENT_ID, REPO_ROOT, mo, print):
         FIGS_DIR,
         INPUT_CSV,
         INPUT_PARQUET,
-        LEGACY_SC_READY_PARQUET,
         PLATEMAP_DIR,
         PW_AGGREGATED_PARQUET,
         PW_FEATURES_SELECTED_CSV,
@@ -444,25 +455,30 @@ def _(mo):
 
 
 @app.cell
-def _(INPUT_CSV, INPUT_PARQUET, add_cell_count_metadata, dedupe_meta, ensure_core_metadata, mo, pd, print):
+def _(INPUT_CSV, INPUT_PARQUET, add_cell_count_metadata, dedupe_meta, ensure_core_metadata, file_record, mo, pd, print):
     print("INPUT DISCOVERY")
     print(f"  Parquet: {'found' if INPUT_PARQUET.exists() else 'not found'} — {INPUT_PARQUET}")
     print(f"  CSV:     {'found' if INPUT_CSV.exists() else 'not found'} — {INPUT_CSV}")
     if INPUT_PARQUET.exists():
-        df_loaded = pd.read_parquet(INPUT_PARQUET)
         _input_kind = "Parquet"
         _input_path = INPUT_PARQUET
     elif INPUT_CSV.exists():
-        df_loaded = pd.read_csv(INPUT_CSV, low_memory=False)
         _input_kind = "CSV fallback"
         _input_path = INPUT_CSV
     else:
         mo.stop(True, mo.callout(mo.md("**NB02 stopped: NB01 output was not found.**\n\n" f"Checked:\n- `{INPUT_PARQUET}`\n- `{INPUT_CSV}`\n\nRun NB01 through `NB01 COMPLETED` and rerun this cell. Downstream cells were stopped to avoid cascading errors."), kind="warn"))
 
+    # Hashed here, next to the read, so the hash always describes the data in memory.
+    input_sha256 = file_record(_input_path, role="input")["sha256"]
+    df_loaded = (
+        pd.read_parquet(_input_path)
+        if _input_path == INPUT_PARQUET
+        else pd.read_csv(_input_path, low_memory=False)
+    )
     df_loaded = add_cell_count_metadata(dedupe_meta(ensure_core_metadata(df_loaded)))
     print(f"✓ Loaded {_input_kind}: {_input_path}")
     print(f"  Cells: {len(df_loaded):,} · columns: {df_loaded.shape[1]:,}")
-    return (df_loaded,)
+    return df_loaded, input_sha256
 
 
 @app.cell
@@ -504,6 +520,74 @@ def _(CONFIG, df_loaded, pd, print):
 @app.cell
 def _(mo):
     mo.md(r"""
+    ## Checkpoints
+
+    NB02 saves the result of each expensive step. Next to each file it writes a small
+    `.settings.json` file with the settings and the file hashes (SHA-256) that produced
+    it. A checkpoint is reused only when these are unchanged. If not, NB02 computes the
+    step again and prints the reason.
+
+    | Checkpoint | Computed again when one of these changes |
+    |---|---|
+    | `single_cell_annotated` | the input file, the included plates, the plate column, a platemap layout |
+    | `single_cell_ready` | all of the above, and the manual well exclusions |
+    | `per_well_aggregated` | all of the above, and the well, control-type, treatment, dose or time column |
+    | `per_well_normalized` | all of the above, and the negative-control values, the normalization control, and the missing-value, MAD and magnitude thresholds |
+    | `per_well_features_selected` | all of the above, and the feature-selection operations |
+
+    A checkpoint without a readable settings file is also computed again. The warning
+    thresholds of SC-09 do not change any checkpoint.
+
+    **Well exclusions, the normalization control and the thresholds are not saved between
+    sessions.** Enter them again in a new session. Otherwise NB02 computes the checkpoints
+    with the default values, so excluded wells come back. Changes to the pipeline code or
+    to library versions are not detected: turn off **Reuse on-disk checkpoints** for one
+    run after an update.
+    """)
+    return
+
+
+@app.cell
+def _(
+    BARCODE_PLATEMAP_CSV,
+    CONFIG,
+    NORM_CONTROL,
+    PLATEMAP_DIR,
+    analysis_plates,
+    exclude_wells_input,
+    input_sha256,
+    mad_epsilon_input,
+    max_missing_fraction_input,
+    max_normalized_magnitude_input,
+    nb02_checkpoint_settings,
+    parse_well_exclusions,
+    print,
+):
+    exclude_wells, _malformed_lines = parse_well_exclusions(exclude_wells_input.value)
+    if _malformed_lines:
+        print("⚠ Ignored malformed manual exclusions; expected one Plate:Well pair per line:")
+        for _line in _malformed_lines:
+            print(f"    - {_line}")
+
+    checkpoint_settings = nb02_checkpoint_settings(
+        CONFIG,
+        input_sha256=input_sha256,
+        plates=analysis_plates,
+        barcode_platemap_csv=BARCODE_PLATEMAP_CSV,
+        platemap_dir=PLATEMAP_DIR,
+        exclude_wells=exclude_wells,
+        norm_control=NORM_CONTROL,
+        max_missing_fraction=max_missing_fraction_input.value,
+        mad_epsilon=mad_epsilon_input.value,
+        max_normalized_magnitude=max_normalized_magnitude_input.value,
+    )
+    print(f"Manual well exclusions: {', '.join(checkpoint_settings['ready']['exclude_wells']) or 'none'}")
+    return checkpoint_settings, exclude_wells
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
     ## 3 — Annotate with platemap (SC-06)
 
     ### SC-06 — Treatment-annotation coverage
@@ -526,14 +610,12 @@ def _(mo):
 @app.cell
 def _(
     BARCODE_PLATEMAP_CSV,
-    CELL_COUNT_METADATA_COLUMN,
-    LEGACY_SC_READY_PARQUET,
     PLATEMAP_DIR,
     SC_ANNOTATED_PARQUET,
     add_cell_count_metadata,
     annotate_per_plate,
-    analysis_plates,
-    checkpoint_matches_plate_scope,
+    checkpoint_settings,
+    checkpoint_stale_reason,
     dedupe_meta,
     df_analysis_scope,
     infer_feature_cols,
@@ -541,11 +623,10 @@ def _(
     print,
     use_checkpoints_input,
     validate_checkpoint_df,
+    writing_checkpoint,
 ):
-    _reuse_annotated = use_checkpoints_input.value and checkpoint_matches_plate_scope(
-        SC_ANNOTATED_PARQUET, analysis_plates
-    )
-    if _reuse_annotated:
+    _stale = checkpoint_stale_reason(SC_ANNOTATED_PARQUET, checkpoint_settings["annotated"])
+    if use_checkpoints_input.value and _stale is None:
         import pandas as _pd
 
         df_annotated = _pd.read_parquet(SC_ANNOTATED_PARQUET)
@@ -558,17 +639,14 @@ def _(
             raise FileNotFoundError(f"PLATEMAP_DIR not found: {PLATEMAP_DIR}")
 
         barcode_index = read_barcode_platemap(BARCODE_PLATEMAP_CSV)
-        if use_checkpoints_input.value and SC_ANNOTATED_PARQUET.exists():
-            print("  ℹ️  Invalidated annotated checkpoint because its plate scope changed")
+        if use_checkpoints_input.value:
+            print(f"  ℹ️  Computing the annotated checkpoint: {_stale}")
         df_annotated = dedupe_meta(annotate_per_plate(df_analysis_scope, barcode_index, PLATEMAP_DIR))
-        df_annotated.to_parquet(SC_ANNOTATED_PARQUET, index=False)
+        with writing_checkpoint(SC_ANNOTATED_PARQUET, checkpoint_settings["annotated"]):
+            df_annotated.to_parquet(SC_ANNOTATED_PARQUET, index=False)
         print(f"✓ Annotated and cached: {SC_ANNOTATED_PARQUET}")
 
-    _migrate_count_metadata = CELL_COUNT_METADATA_COLUMN not in df_annotated.columns
     df_annotated = add_cell_count_metadata(df_annotated)
-    if _migrate_count_metadata:
-        df_annotated.to_parquet(SC_ANNOTATED_PARQUET, index=False)
-        print(f"  ✓ Added {CELL_COUNT_METADATA_COLUMN} to annotated checkpoint")
 
     print(f"  Shape: {df_annotated.shape}")
     return (df_annotated,)
@@ -614,14 +692,13 @@ def _(mo):
 @app.cell
 def _(
     BARCODE_PLATEMAP_CSV,
-    CELL_COUNT_METADATA_COLUMN,
     PLATEMAP_DIR,
     SC_READY_PARQUET,
     add_cell_count_metadata,
-    analysis_plates,
-    checkpoint_matches_plate_scope,
+    checkpoint_settings,
+    checkpoint_stale_reason,
     df_annotated,
-    exclude_wells_input,
+    exclude_wells,
     find_wells_missing_from_layout,
     infer_feature_cols,
     norm_well,
@@ -630,27 +707,18 @@ def _(
     read_barcode_platemap,
     use_checkpoints_input,
     validate_checkpoint_df,
+    writing_checkpoint,
 ):
-    _ready_source = (
-        SC_READY_PARQUET
-        if SC_READY_PARQUET.exists()
-        else LEGACY_SC_READY_PARQUET
-    )
-    _reuse_ready = use_checkpoints_input.value and checkpoint_matches_plate_scope(
-        _ready_source, analysis_plates
-    )
-    if _reuse_ready:
+    _stale = checkpoint_stale_reason(SC_READY_PARQUET, checkpoint_settings["ready"])
+    if use_checkpoints_input.value and _stale is None:
         import pandas as _pd
 
-        df_ready = _pd.read_parquet(_ready_source)
+        df_ready = _pd.read_parquet(SC_READY_PARQUET)
         validate_checkpoint_df(df_ready, "ready", infer_feature_cols(df_ready))
-        print(f"✓ Reused single-cell output: {_ready_source}")
-        if _ready_source == LEGACY_SC_READY_PARQUET:
-            df_ready.to_parquet(SC_READY_PARQUET, index=False)
-            print(f"  ✓ Promoted legacy cache file to declared NB02 output: {SC_READY_PARQUET}")
+        print(f"✓ Reused single-cell output: {SC_READY_PARQUET}")
     else:
-        if use_checkpoints_input.value and SC_READY_PARQUET.exists():
-            print("  ℹ️  Invalidated ready checkpoint because its plate scope changed")
+        if use_checkpoints_input.value:
+            print(f"  ℹ️  Computing the ready checkpoint: {_stale}")
         barcode_index_for_exclusion = read_barcode_platemap(BARCODE_PLATEMAP_CSV)
         missing_pairs = find_wells_missing_from_layout(
             df_annotated, barcode_index_for_exclusion, PLATEMAP_DIR
@@ -662,42 +730,22 @@ def _(
         else:
             print("✓  All wells present in platemap layout")
 
-        exclude_wells: dict[str, list[str]] = {}
-        _invalid_exclusion_lines = []
-        for _line in exclude_wells_input.value.splitlines():
-            _line = _line.strip()
-            if not _line:
-                continue
-            if ":" not in _line:
-                _invalid_exclusion_lines.append(_line)
-                continue
-            _plate, _well = _line.split(":", 1)
-            exclude_wells.setdefault(_plate.strip(), []).append(_well.strip())
-        if _invalid_exclusion_lines:
-            print("⚠ Ignored malformed manual exclusions; expected one Plate:Well pair per line:")
-            for _line in _invalid_exclusion_lines:
-                print(f"    - {_line}")
-
         df_ready = df_annotated.copy()
         df_ready["__well_norm__"] = df_ready["Metadata_Well"].map(norm_well)
         remove_mask = pd.Series(False, index=df_ready.index)
         for _plate, _well in missing_pairs:
             remove_mask |= (df_ready["Metadata_Plate"] == _plate) & (df_ready["__well_norm__"] == _well)
         for _plate, _wells in exclude_wells.items():
-            _wells_norm = [norm_well(w) for w in _wells]
-            remove_mask |= (df_ready["Metadata_Plate"] == _plate) & (df_ready["__well_norm__"].isin(_wells_norm))
+            remove_mask |= (df_ready["Metadata_Plate"] == _plate) & (df_ready["__well_norm__"].isin(_wells))
 
         n_removed = int(remove_mask.sum())
         df_ready = df_ready.loc[~remove_mask].drop(columns="__well_norm__", errors="ignore")
-        df_ready.to_parquet(SC_READY_PARQUET, index=False)
+        with writing_checkpoint(SC_READY_PARQUET, checkpoint_settings["ready"]):
+            df_ready.to_parquet(SC_READY_PARQUET, index=False)
         print(f"  Removed {n_removed} rows → {df_ready.shape[0]:,} cells remaining")
         print(f"✓ Declared single-cell output written: {SC_READY_PARQUET}")
 
-    _migrate_count_metadata = CELL_COUNT_METADATA_COLUMN not in df_ready.columns
     df_ready = add_cell_count_metadata(df_ready)
-    if _migrate_count_metadata:
-        df_ready.to_parquet(SC_READY_PARQUET, index=False)
-        print(f"  ✓ Added {CELL_COUNT_METADATA_COLUMN} to ready checkpoint")
     _ready_wells = df_ready.groupby(["Metadata_Plate", "Metadata_Well"]).ngroups
     print(f"✓ Ready for aggregation: {len(df_ready):,} cells across {_ready_wells:,} wells")
     return (df_ready,)
@@ -726,34 +774,25 @@ def _(
     CELL_COUNT_METADATA_COLUMN,
     PW_AGGREGATED_PARQUET,
     RESOLVED_CONFIG,
-    analysis_plates,
-    checkpoint_matches_plate_scope,
+    checkpoint_settings,
+    checkpoint_stale_reason,
     df_ready,
     infer_feature_cols,
     print,
     use_checkpoints_input,
     validate_checkpoint_df,
+    writing_checkpoint,
 ):
-    _reuse_aggregated = use_checkpoints_input.value and checkpoint_matches_plate_scope(
-        PW_AGGREGATED_PARQUET, analysis_plates, plate_col=RESOLVED_CONFIG.plate_col
-    )
-    if _reuse_aggregated:
+    _stale = checkpoint_stale_reason(PW_AGGREGATED_PARQUET, checkpoint_settings["aggregated"])
+    if use_checkpoints_input.value and _stale is None:
         import pandas as _pd
 
         df_aggregated = _pd.read_parquet(PW_AGGREGATED_PARQUET)
-        if CELL_COUNT_METADATA_COLUMN not in df_aggregated.columns:
-            _well_keys = [RESOLVED_CONFIG.plate_col, RESOLVED_CONFIG.well_col]
-            _count_lookup = df_ready[_well_keys + [CELL_COUNT_METADATA_COLUMN]].drop_duplicates(_well_keys)
-            df_aggregated = df_aggregated.merge(
-                _count_lookup, on=_well_keys, how="left", validate="one_to_one"
-            )
-            df_aggregated.to_parquet(PW_AGGREGATED_PARQUET, index=False)
-            print(f"  ✓ Added {CELL_COUNT_METADATA_COLUMN} to aggregated checkpoint")
         validate_checkpoint_df(df_aggregated, "aggregated", infer_feature_cols(df_aggregated))
         print(f"✓ Reused checkpoint: {PW_AGGREGATED_PARQUET}")
     else:
-        if use_checkpoints_input.value and PW_AGGREGATED_PARQUET.exists():
-            print("  ℹ️  Invalidated aggregated checkpoint because its plate scope changed")
+        if use_checkpoints_input.value:
+            print(f"  ℹ️  Computing the aggregated checkpoint: {_stale}")
         _candidate_strata = [
             RESOLVED_CONFIG.plate_col,
             RESOLVED_CONFIG.well_col,
@@ -780,7 +819,8 @@ def _(
             .median(numeric_only=True)
         )
 
-        df_aggregated.to_parquet(PW_AGGREGATED_PARQUET, index=False)
+        with writing_checkpoint(PW_AGGREGATED_PARQUET, checkpoint_settings["aggregated"]):
+            df_aggregated.to_parquet(PW_AGGREGATED_PARQUET, index=False)
         print(f"✓ Cached: {PW_AGGREGATED_PARQUET}")
 
     expected_wells = df_ready.groupby(
@@ -829,12 +869,11 @@ def _(mo):
 
 @app.cell
 def _(
-    CELL_COUNT_METADATA_COLUMN,
     NORM_CONTROL,
     PW_NORMALIZED_PARQUET,
     RESOLVED_CONFIG,
-    analysis_plates,
-    checkpoint_matches_plate_scope,
+    checkpoint_settings,
+    checkpoint_stale_reason,
     clean_features_before_normalization,
     df_aggregated,
     drop_extreme_magnitude_features,
@@ -848,22 +887,13 @@ def _(
     print,
     use_checkpoints_input,
     validate_checkpoint_df,
+    writing_checkpoint,
 ):
-    _reuse_normalized = use_checkpoints_input.value and checkpoint_matches_plate_scope(
-        PW_NORMALIZED_PARQUET, analysis_plates, plate_col=RESOLVED_CONFIG.plate_col
-    )
-    if _reuse_normalized:
+    _stale = checkpoint_stale_reason(PW_NORMALIZED_PARQUET, checkpoint_settings["normalized"])
+    if use_checkpoints_input.value and _stale is None:
         import pandas as _pd
 
         df_normalized = _pd.read_parquet(PW_NORMALIZED_PARQUET)
-        if CELL_COUNT_METADATA_COLUMN not in df_normalized.columns:
-            _well_keys = [RESOLVED_CONFIG.plate_col, RESOLVED_CONFIG.well_col]
-            _count_lookup = df_aggregated[_well_keys + [CELL_COUNT_METADATA_COLUMN]].drop_duplicates(_well_keys)
-            df_normalized = df_normalized.merge(
-                _count_lookup, on=_well_keys, how="left", validate="one_to_one"
-            )
-            df_normalized.to_parquet(PW_NORMALIZED_PARQUET, index=False)
-            print(f"  ✓ Added {CELL_COUNT_METADATA_COLUMN} to normalized checkpoint")
         validate_checkpoint_df(df_normalized, "normalized", infer_feature_cols(df_normalized), strict=True)
         print(f"✓ Reused checkpoint: {PW_NORMALIZED_PARQUET}")
         sc07b_status = "REUSED"
@@ -871,8 +901,8 @@ def _(
         n_near_zero_mad_features = None
         n_extreme_magnitude_features = None
     else:
-        if use_checkpoints_input.value and PW_NORMALIZED_PARQUET.exists():
-            print("  ℹ️  Invalidated normalized checkpoint because its plate scope changed")
+        if use_checkpoints_input.value:
+            print(f"  ℹ️  Computing the normalized checkpoint: {_stale}")
         pre_norm_feature_cols = infer_feature_cols(df_aggregated)
         df_cleaned, cleaned_feature_cols, clean_summary = clean_features_before_normalization(
             df_aggregated, pre_norm_feature_cols, max_missing_fraction=float(max_missing_fraction_input.value),
@@ -929,7 +959,8 @@ def _(
             print("  ✓  No implausible post-normalization magnitudes detected.")
         n_extreme_magnitude_features = len(extreme_magnitude_report)
 
-        df_normalized.to_parquet(PW_NORMALIZED_PARQUET, index=False)
+        with writing_checkpoint(PW_NORMALIZED_PARQUET, checkpoint_settings["normalized"]):
+            df_normalized.to_parquet(PW_NORMALIZED_PARQUET, index=False)
         print(f"✓ Normalized and cached: {PW_NORMALIZED_PARQUET}  →  {df_normalized.shape}")
     print(
         f"✓ Normalized profile ready: {len(df_normalized):,} wells · "
@@ -1220,6 +1251,8 @@ def _(
     PW_FEATURES_SELECTED_PARQUET,
     analysis_plates,
     checkpoint_matches_plate_scope,
+    checkpoint_settings,
+    checkpoint_stale_reason,
     df_normalized,
     enforce_pascalcase_metadata_columns,
     feat_cols_norm,
@@ -1232,6 +1265,7 @@ def _(
     validate_checkpoint_df,
     write_csv_protected,
     write_parquet_protected,
+    writing_checkpoint,
 ):
     _feature_scope_matches = checkpoint_matches_plate_scope(
         PW_FEATURES_SELECTED_PARQUET, analysis_plates
@@ -1242,26 +1276,20 @@ def _(
     if use_checkpoints_input.value and _feature_scope_matches and PW_FEATURES_SELECTED_PARQUET.exists():
         _checkpoint_schema = _pd.read_parquet(PW_FEATURES_SELECTED_PARQUET)
         _checkpoint_identifiers = technical_identifier_columns(_checkpoint_schema)
-    _feature_checkpoint_current = _feature_scope_matches and not _checkpoint_identifiers
+    _stale = checkpoint_stale_reason(
+        PW_FEATURES_SELECTED_PARQUET, checkpoint_settings["feature_selected"]
+    )
 
-    if use_checkpoints_input.value and _feature_checkpoint_current and not OVERWRITE_EXISTING_OUTPUTS:
+    if use_checkpoints_input.value and _stale is None and not OVERWRITE_EXISTING_OUTPUTS:
 
         df_feature_selected = _pd.read_parquet(PW_FEATURES_SELECTED_PARQUET)
-        if CELL_COUNT_METADATA_COLUMN not in df_feature_selected.columns:
-            _well_keys = ["Metadata_Plate", "Metadata_Well"]
-            _count_lookup = df_normalized[_well_keys + [CELL_COUNT_METADATA_COLUMN]].drop_duplicates(_well_keys)
-            df_feature_selected = df_feature_selected.merge(
-                _count_lookup, on=_well_keys, how="left", validate="one_to_one"
-            )
-            df_feature_selected.to_parquet(PW_FEATURES_SELECTED_PARQUET, index=False)
-            print(f"  ✓ Added {CELL_COUNT_METADATA_COLUMN} to feature-selected checkpoint")
         validate_checkpoint_df(
             df_feature_selected, "feature_selected", infer_feature_cols(df_feature_selected), strict=True,
         )
         print(f"✓ Reused checkpoint: {PW_FEATURES_SELECTED_PARQUET}")
     else:
-        if use_checkpoints_input.value and PW_FEATURES_SELECTED_PARQUET.exists() and not _feature_scope_matches:
-            print("  ℹ️  Invalidated feature-selected checkpoint because its plate scope changed")
+        if use_checkpoints_input.value and _stale:
+            print(f"  ℹ️  Computing the feature-selected checkpoint: {_stale}")
         if _checkpoint_identifiers:
             print("  ℹ️  Invalidated legacy feature-selected checkpoint: technical identifier columns were detected")
             print(f"     Columns to remove: {len(_checkpoint_identifiers):,}")
@@ -1294,16 +1322,20 @@ def _(
         if missing_meta:
             raise ValueError(f"Required metadata columns missing: {missing_meta}")
 
+        # Changed settings alone never replace this result file; see the overwrite rule.
         try:
-            export_status = write_parquet_protected(
-                df_feature_selected,
-                PW_FEATURES_SELECTED_PARQUET,
-                overwrite=(
-                    OVERWRITE_EXISTING_OUTPUTS
-                    or not _feature_scope_matches
-                    or bool(_checkpoint_identifiers)
-                ),
-            )
+            with writing_checkpoint(
+                PW_FEATURES_SELECTED_PARQUET, checkpoint_settings["feature_selected"]
+            ):
+                export_status = write_parquet_protected(
+                    df_feature_selected,
+                    PW_FEATURES_SELECTED_PARQUET,
+                    overwrite=(
+                        OVERWRITE_EXISTING_OUTPUTS
+                        or not _feature_scope_matches
+                        or bool(_checkpoint_identifiers)
+                    ),
+                )
         except FileExistsError as _error:
             mo.stop(
                 True,
