@@ -2,10 +2,9 @@
 
 ``find_repo_root`` lets every notebook work regardless of the current working
 directory (VS Code / Jupyter / marimo all differ on this). The protected
-write helpers formalize a pattern used repeatedly across the original
-notebooks: never silently replace an existing output that differs from the
-freshly computed result -- compare first, and only overwrite when the caller
-opts in via ``overwrite=True``.
+write helpers share one rule: ``overwrite=True`` always writes;
+``overwrite=False`` keeps a file with the same content and raises
+``FileExistsError`` when the new content differs.
 """
 
 from __future__ import annotations
@@ -13,7 +12,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Sequence
 
+import filecmp
 import sqlite3
+import tempfile
 
 import numpy as np
 import pandas as pd
@@ -208,17 +209,6 @@ def find_repo_root(
     return start.parents[5] if len(start.parents) > 5 else start
 
 
-def parquet_structure(path: Path) -> tuple[int, list[str]]:
-    """Return Parquet row count and column names without loading the table."""
-    import pyarrow.parquet as pq
-
-    parquet_file = pq.ParquetFile(path)
-    return (
-        int(parquet_file.metadata.num_rows),
-        list(parquet_file.schema_arrow.names),
-    )
-
-
 def checkpoint_matches_plate_scope(
     path: Path,
     included_plates,
@@ -236,58 +226,111 @@ def checkpoint_matches_plate_scope(
     return observed == {str(plate) for plate in included_plates}
 
 
-def write_parquet_protected(df: pd.DataFrame, path: Path, *, overwrite: bool) -> str:
-    """Write *df* to *path* as Parquet unless an incompatible file already exists.
+def _write_protected(
+    path: Path,
+    write: Callable[[Path], None],
+    same: Callable[[Path, Path], bool],
+    *,
+    overwrite: bool,
+) -> str:
+    """Apply the overwrite rule of the module docstring to one table file.
 
-    The existence check compares row count and column names only (not full
-    content) -- deliberately cheap, since these tables can be large single-cell
-    profiles. Returns one of ``"created"``, ``"unchanged"``, ``"replaced"``.
-    Raises ``FileExistsError`` if the existing file differs and ``overwrite=False``.
+    With ``overwrite=False`` the new table is written to a temporary folder next to
+    ``path`` and compared with the existing file by ``same(existing, new)``.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    if path.exists():
-        existing_rows, existing_columns = parquet_structure(path)
-        if existing_rows == len(df) and existing_columns == list(df.columns):
-            return "unchanged"
-        if not overwrite:
-            raise FileExistsError(
-                "Existing Parquet file differs from the current dataset and "
-                f"was not overwritten: {path}"
-            )
-        df.to_parquet(path, index=False)
+    if not path.exists():
+        write(path)
+        return "created"
+    if overwrite:
+        write(path)
         return "replaced"
 
-    df.to_parquet(path, index=False)
-    return "created"
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        new = Path(folder) / path.name
+        write(new)
+        if same(path, new):
+            return "unchanged"
+    raise FileExistsError(
+        f"Not replaced, because the new result differs from the existing file: {path}. "
+        "To replace it, turn on 'Overwrite existing outputs' and run again. "
+        "To keep it, move or rename it first."
+    )
+
+
+def _same_parquet(old: Path, new: Path) -> bool:
+    """Compare column names, types and values, one column at a time to save memory."""
+    import pyarrow.parquet as pq
+
+    with pq.ParquetFile(old) as a, pq.ParquetFile(new) as b:
+        return (
+            a.schema_arrow.equals(b.schema_arrow)
+            and a.metadata.num_rows == b.metadata.num_rows
+            and all(a.read([c]).equals(b.read([c])) for c in a.schema_arrow.names)
+        )
+
+
+def _same_csv(old: Path, new: Path) -> bool:
+    """Compare the two CSV files byte by byte."""
+    return filecmp.cmp(old, new, shallow=False)
+
+
+def write_parquet_protected(df: pd.DataFrame, path: Path, *, overwrite: bool) -> str:
+    """Write *df* to *path* as Parquet, without the index.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Table to write.
+    path : Path
+        Output file. Missing parent folders are created.
+    overwrite : bool
+        True always writes. False never replaces an existing file.
+
+    Returns
+    -------
+    str
+        ``"created"``, ``"replaced"``, or ``"unchanged"`` (``overwrite=False`` and the file
+        already holds the same column names, column order, types and values, in the same row order).
+
+    Raises
+    ------
+    FileExistsError
+        The existing file differs and ``overwrite=False``.
+    """
+    return _write_protected(
+        path, lambda p: df.to_parquet(p, index=False), _same_parquet, overwrite=overwrite
+    )
 
 
 def write_csv_protected(df: pd.DataFrame, path: Path, *, overwrite: bool) -> str:
-    """Write *df* to *path* as CSV, comparing column headers only.
+    """Write *df* to *path* as CSV, without the index.
 
-    This mirrors the parquet check's "cheap by design" intent for large
-    interoperability copies. Returns one of ``"created"``, ``"unchanged"``,
-    ``"replaced"``.
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Table to write.
+    path : Path
+        Output file. Missing parent folders are created.
+    overwrite : bool
+        True always writes. False never replaces an existing file.
+
+    Returns
+    -------
+    str
+        ``"created"``, ``"replaced"``, or ``"unchanged"`` (``overwrite=False`` and the file
+        is byte for byte what *df* would write).
+
+    Raises
+    ------
+    FileExistsError
+        The existing file differs and ``overwrite=False``.
     """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    if path.exists():
-        if overwrite:
-            df.to_csv(path, index=False)
-            return "replaced"
-        existing_header = pd.read_csv(path, nrows=0).columns.tolist()
-        if existing_header == list(df.columns):
-            return "unchanged"
-        raise FileExistsError(
-            "Existing CSV columns differ from the current dataset and "
-            f"the file was not overwritten: {path}. Enable 'Overwrite existing outputs' "
-            "to replace this incompatible file, or move it aside to preserve the old run."
-        )
-
-    df.to_csv(path, index=False)
-    return "created"
+    return _write_protected(
+        path, lambda p: df.to_csv(p, index=False), _same_csv, overwrite=overwrite
+    )
 
 
 def _tables_equal(a: pd.DataFrame, b: pd.DataFrame) -> bool:
@@ -301,7 +344,7 @@ def _tables_equal(a: pd.DataFrame, b: pd.DataFrame) -> bool:
     if list(a.columns) != list(b.columns) or a.shape != b.shape:
         return False
     for col in a.columns:
-        if pd.api.types.is_float_dtype(a[col]) or pd.api.types.is_float_dtype(b[col]):
+        if pd.api.types.is_float_dtype(a[col]) and pd.api.types.is_float_dtype(b[col]):
             if not np.allclose(
                 a[col].to_numpy(dtype=float),
                 b[col].to_numpy(dtype=float),
@@ -362,29 +405,18 @@ def validate_checkpoint_df(
         raise ValueError(f"Checkpoint '{label}' contains exported index columns: {unnamed_columns}")
 
 
+def _same_summary(old: Path, new: Path) -> bool:
+    """Same bytes, or same values within the float tolerance of :func:`_tables_equal`."""
+    return _same_csv(old, new) or _tables_equal(pd.read_csv(old), pd.read_csv(new))
+
+
 def write_summary_table_protected(df: pd.DataFrame, path: Path, *, overwrite: bool) -> str:
-    """Write a small summary table (cell counts, feature-integrity report, ...)
-    with a full-content protected-overwrite check.
+    """Write a small summary table (cell counts, feature-integrity report, ...) as CSV.
 
-    Unlike the parquet/CSV helpers above, this compares every value (not just
-    shape/headers), since these tables are small enough that a full
-    comparison is cheap and a content-level guarantee is worth having.
-    Returns one of ``"created"``, ``"unchanged"``, ``"replaced"``.
+    Same rule and return values as :func:`write_csv_protected`, except that
+    ``overwrite=False`` also reports ``"unchanged"`` when the numbers differ only within
+    the ``np.allclose`` default tolerance (relative 1e-5, absolute 1e-8).
     """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    if path.exists():
-        existing = pd.read_csv(path)
-        if _tables_equal(existing, df):
-            return "unchanged"
-        if not overwrite:
-            raise FileExistsError(
-                "Existing table differs from the freshly computed result and "
-                f"was not overwritten: {path}"
-            )
-        df.to_csv(path, index=False)
-        return "replaced"
-
-    df.to_csv(path, index=False)
-    return "created"
+    return _write_protected(
+        path, lambda p: df.to_csv(p, index=False), _same_summary, overwrite=overwrite
+    )

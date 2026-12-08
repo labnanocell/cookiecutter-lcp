@@ -1808,6 +1808,12 @@ def _(mo):
     Parquet is the primary pipeline format because it preserves data
     types and is efficient for wide tables. CSV is retained for
     interoperability.
+
+    **Overwrite existing outputs** is off by default. Then a rerun keeps a result
+    table that has the same content. If the new table is different, the notebook
+    stops with an error that names the file. Turn the setting on to replace old
+    results. The plate-map figures are always written again. An existing provenance
+    file is kept without any comparison.
     """)
     return
 

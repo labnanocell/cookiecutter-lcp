@@ -239,6 +239,29 @@ cell), not a `.ipynb`. This matters for how you work with them:
   by a *different* cell, it must not start with `_`, or `marimo check --fix`
   will silently drop it from that cell's exports.
 
+### Overwriting outputs
+
+**Overwrite existing outputs** is a checkbox in the notebooks (saved as
+`overwrite_existing_outputs` in `experiment_config.json`, off by default). For the
+result tables written by the `io.py` writers:
+
+| Setting | What a rerun does to an existing table |
+|---|---|
+| on | always writes the new table |
+| off, same content | keeps the file and reports `unchanged` |
+| off, different content | keeps the file and stops with an error that names it |
+
+"Same content" means the same columns, column order, types and values, in the same row
+order. The small summary tables (`write_summary_table_protected`) also treat very small
+float differences (`np.allclose` defaults) as the same. After you change a setting or the
+input data, turn the checkbox on, or move the old results first. With the checkbox off,
+the check writes a temporary copy next to the file, so it needs free disk space.
+
+The rule does not cover every file. Many figures, saved models and provenance files are
+kept without any comparison, so they can be older than the tables. Some figures are always
+written again. NB00 keeps an existing converted Parquet file, and NB02 reuses its
+checkpoints when **Reuse on-disk checkpoints** is on.
+
 ### Saving an HTML + PDF analysis record
 
 Every pipeline notebook ends with one **"Save report (HTML + PDF)"** control.
@@ -374,7 +397,7 @@ file) imported by every notebook:
 | Module | What it holds |
 |--------|---------------|
 | `config.py` | `ExperimentConfig`, plate-format table, `validate_configuration`, `find_column` |
-| `io.py` | Repo-root discovery, protected (never-silently-overwrite) parquet/CSV/table writers, checkpoint resume helpers |
+| `io.py` | Repo-root discovery, protected parquet/CSV/table writers (see *Overwriting outputs*), checkpoint resume helpers |
 | `metadata.py` | Core metadata normalization, platemap reading/annotation |
 | `feature_select.py` | Feature-column detection, pycytominer `feature_select` wrapper |
 | `normalize.py` | Missingness filtering/imputation, per-plate `mad_robustize` normalization |

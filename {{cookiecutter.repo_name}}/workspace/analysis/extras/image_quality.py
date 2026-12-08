@@ -549,6 +549,11 @@ def _(
 def _(mo):
     mo.md(r"""
     ## 6 — Protected export
+
+    **Overwrite existing outputs** is off by default. Then a rerun keeps a result
+    table that has the same content. If the new table is different, the notebook
+    stops with an error that names the file. Turn the setting on to replace old
+    results. Figures and the provenance file are always written again.
     """)
     return
 

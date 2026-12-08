@@ -164,6 +164,15 @@ def _(mo):
     Select the experiment to process. Its saved configuration from NB01 is
     loaded automatically. Most NB02 parameters have safe defaults and are
     available under **Advanced settings** only when they need review.
+
+    **Overwrite existing outputs** is off by default. Then a rerun keeps a result
+    table that has the same content. If the new table is different, the notebook
+    stops with an error that names the file. Turn the setting on to replace old
+    results. Existing figures and the provenance file are kept without any comparison.
+
+    The rule covers the final profile and the two summary tables. The checkpoints and
+    `single_cell_ready.parquet` follow **Reuse on-disk checkpoints** instead. The final
+    Parquet file is also replaced when its set of plates changes.
     """)
     return
 
@@ -1348,7 +1357,7 @@ def _(
                 mo.md(
                     "**The protected interoperability CSV differs from the current result.**\n\n"
                     f"`{_error}`\n\nEnable **Overwrite existing outputs** only after confirming that "
-                    "the new schema is expected."
+                    "the new values are expected."
                 ),
                 kind="danger",
             ),

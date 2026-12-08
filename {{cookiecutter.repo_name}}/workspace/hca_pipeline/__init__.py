@@ -21,7 +21,6 @@ from .feature_select import (
 from .io import (
     checkpoint_matches_plate_scope,
     find_repo_root,
-    parquet_structure,
     resolve_resume_stage,
     validate_checkpoint_df,
     write_csv_protected,
@@ -77,7 +76,6 @@ __all__ = [
     "technical_identifier_columns",
     "checkpoint_matches_plate_scope",
     "find_repo_root",
-    "parquet_structure",
     "resolve_resume_stage",
     "validate_checkpoint_df",
     "write_csv_protected",

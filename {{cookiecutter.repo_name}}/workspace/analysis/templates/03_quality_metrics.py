@@ -1416,9 +1416,13 @@ def _(mo):
     ## 10 — Protected export of results
 
     All tables are small per-plate/per-treatment summaries, so they are
-    written with `write_summary_table_protected` (full-content compare)
-    rather than the header-only `write_csv_protected` used for large
-    per-well/per-cell tables elsewhere in the pipeline.
+    written with `write_summary_table_protected`. It compares every value, and
+    treats very small float differences (`np.allclose`) as the same.
+
+    **Overwrite existing outputs** is off by default. Then a rerun keeps a result
+    table that has the same content. If the new table is different, the notebook
+    stops with an error that names the file. Turn the setting on to replace old
+    results. Existing figures and the provenance file are kept without any comparison.
     """)
     return
 

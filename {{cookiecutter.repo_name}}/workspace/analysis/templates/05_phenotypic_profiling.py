@@ -228,6 +228,12 @@ def _(mo):
     vocabulary come from the saved `ExperimentConfig` (shared with every other notebook in the
     pipeline); the choices below (which latent spaces to run, thresholds, random seed) are
     algorithmic decisions local to this notebook and are not persisted to `experiment_config.json`.
+
+    **Overwrite existing outputs** is off by default. Then a rerun keeps a result
+    table that has the same content. If the new table is different, the notebook
+    stops with an error that names the file. Turn the setting on to replace old
+    results. Existing saved models, provenance files and some figures are kept without
+    any comparison.
     """)
     return
 
@@ -1844,12 +1850,12 @@ def _(
                 )
                 print(f"  ✓ dose_lda_cv.csv {_status}")
             if _dose_lda.get("confusion_matrix") is not None:
-                _cm_path = _directories["results"] / "confusion_matrix.csv"
-                if _cm_path.exists() and not OVERWRITE_EXISTING_OUTPUTS:
-                    print("  ↳ confusion_matrix.csv unchanged (existing file preserved)")
-                else:
-                    _dose_lda["confusion_matrix"].to_csv(_cm_path)
-                    print("  ✓ confusion_matrix.csv written")
+                _status = write_csv_protected(
+                    _dose_lda["confusion_matrix"].rename_axis("").reset_index(),
+                    _directories["results"] / "confusion_matrix.csv",
+                    overwrite=OVERWRITE_EXISTING_OUTPUTS,
+                )
+                print(f"  ✓ confusion_matrix.csv {_status}")
 
             _fig, _axes = plt.subplots(1, 2, figsize=(14, 5))
             scatter_panel(_axes[0], _dose_lda["X_lda"][:, 0], _dose_lda["X_lda"][:, 1],
