@@ -25,6 +25,26 @@ def norm_well(x: str) -> str:
     return f"{m.group(1)}{int(m.group(2)):02d}" if m else s
 
 
+def parse_well_exclusions(text: str) -> tuple[dict[str, list[str]], list[str]]:
+    """Parse manual exclusions, one ``Plate:Well`` per line.
+
+    Returns ``({plate: sorted well IDs}, malformed_lines)``. Wells are normalised with
+    :func:`norm_well`; empty lines are skipped.
+    """
+    wells: dict[str, set[str]] = {}
+    malformed = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if ":" not in line:
+            malformed.append(line)
+            continue
+        plate, well = line.split(":", 1)
+        wells.setdefault(plate.strip(), set()).add(norm_well(well))
+    return {plate: sorted(found) for plate, found in wells.items()}, malformed
+
+
 def ensure_core_metadata(
     df: pd.DataFrame,
     plate_value: Optional[str] = None,

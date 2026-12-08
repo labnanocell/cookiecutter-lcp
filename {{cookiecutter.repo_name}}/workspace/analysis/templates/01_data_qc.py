@@ -1253,8 +1253,10 @@ def _(mo):
     | `excluded_cells.parquet` | cells failing profile QC (keys + reason) | NB04 |
     | `dna_content_peaks.csv`, `dna_content_per_well.csv` | per plate / per well | review |
 
-    Existing files are protected: a file whose content differs is not
-    replaced unless **Overwrite existing outputs** is on.
+    **Overwrite existing outputs** is off by default. Then a rerun keeps a result
+    table that has the same content. If the new table is different, the notebook
+    stops with an error that names the file. Turn the setting on to replace old
+    results. Existing figures and the provenance file are kept without any comparison.
     """)
     return
 
