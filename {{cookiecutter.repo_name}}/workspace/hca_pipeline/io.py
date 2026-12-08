@@ -391,6 +391,49 @@ def _tables_equal(a: pd.DataFrame, b: pd.DataFrame) -> bool:
     return True
 
 
+def _same_figure(old: Path, new: Path) -> bool:
+    """PNG: same pixels, so a new library version in the metadata does not count. Else: same bytes."""
+    if new.suffix.lower() == ".png":
+        from matplotlib.image import imread
+
+        try:
+            a = imread(old)
+        except (OSError, SyntaxError, ValueError):  # a damaged old file is not the same figure
+            return False
+        b = imread(new)
+        return a.shape == b.shape and np.array_equal(a, b)
+    return _same_csv(old, new)
+
+
+def save_figure_protected(figure, path: Path, *, overwrite: bool, **savefig_kwargs) -> str:
+    """Save a Matplotlib figure with the rule of :func:`write_parquet_protected`.
+
+    Returns ``"created"``, ``"replaced"`` or ``"unchanged"``; raises ``FileExistsError``
+    when the figure differs and ``overwrite=False``. Other keywords go to ``savefig``.
+    """
+    import matplotlib
+
+    path = Path(path)
+    dates = {".pdf": "CreationDate", ".svg": "Date"}  # a time stamp would always differ
+    if path.suffix.lower() in dates:
+        savefig_kwargs.setdefault("metadata", {dates[path.suffix.lower()]: None})
+
+    def write(target: Path) -> None:
+        with matplotlib.rc_context({"svg.hashsalt": "hca_pipeline"}):
+            figure.savefig(target, **savefig_kwargs)
+
+    return _write_protected(path, write, _same_figure, overwrite=overwrite)
+
+
+def write_model_protected(model, path: Path, *, overwrite: bool) -> str:
+    """Save a fitted model with joblib, with the rule of :func:`write_parquet_protected`."""
+    import joblib
+
+    return _write_protected(
+        path, lambda p: joblib.dump(model, p), _same_csv, overwrite=overwrite
+    )
+
+
 def resolve_resume_stage(
     stage_paths: Sequence[tuple[str, Path]],
 ) -> tuple[str | None, Path | None]:

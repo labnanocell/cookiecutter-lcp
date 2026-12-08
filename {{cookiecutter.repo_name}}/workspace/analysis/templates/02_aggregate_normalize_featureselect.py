@@ -109,6 +109,7 @@ def _(Path, mo, print):
         write_csv_protected,
         write_parquet_protected,
         write_summary_table_protected,
+        save_figure_protected,
     )
     from hca_pipeline.metadata import (
         CELL_COUNT_METADATA_COLUMN,
@@ -157,6 +158,7 @@ def _(Path, mo, print):
         normalize_per_plate_mad_robustize,
         parse_well_exclusions,
         read_barcode_platemap,
+        save_figure_protected,
         select_features,
         technical_identifier_columns,
         validate_checkpoint_df,
@@ -184,7 +186,7 @@ def _(mo):
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
-    results. Existing figures and the provenance file are kept without any comparison.
+    results. Figures follow the same rule. The provenance file is kept without any comparison.
 
     The rule covers the final profile and the two summary tables. The checkpoints and
     `single_cell_ready.parquet` are replaced whenever they are recomputed (see
@@ -1056,8 +1058,7 @@ def _(
     np,
     plt,
     print,
-    silhouette_score,
-):
+    silhouette_score, save_figure_protected):
     def _pca_coordinates(feature_matrix):
         if min(feature_matrix.shape) < 2:
             raise ValueError(
@@ -1096,12 +1097,10 @@ def _(
     fig_sc08.suptitle("SC-08: Plate-effect assessment", fontsize=13, fontweight="bold")
     fig_sc08.tight_layout()
     _sc08_path = FIGS_DIR / "sc08_plate_effect_pca.png"
-    if _sc08_path.exists() and not OVERWRITE_EXISTING_OUTPUTS:
-        print(f"ℹ Existing SC-08 figure protected; current figure is displayed but not written: {_sc08_path}")
-    else:
-        _figure_action = "replaced" if _sc08_path.exists() else "created"
-        fig_sc08.savefig(_sc08_path, dpi=150, bbox_inches="tight")
-        print(f"✓ SC-08 figure {_figure_action} and displayed: {_sc08_path} ({_sc08_path.stat().st_size:,} bytes)")
+    _status = save_figure_protected(
+        fig_sc08, _sc08_path, overwrite=OVERWRITE_EXISTING_OUTPUTS, dpi=150, bbox_inches="tight"
+    )
+    print(f"✓ SC-08 figure {_status} and displayed: {_sc08_path}")
 
     unique_plates = np.unique(plates_norm)
     if len(unique_plates) > 1 and X_norm.shape[0] > len(unique_plates):
@@ -1133,8 +1132,7 @@ def _(
     pd,
     plt,
     print,
-    write_summary_table_protected,
-):
+    write_summary_table_protected, save_figure_protected):
     replicate_group_cols = [RESOLVED_CONFIG.treatment_col]
     if RESOLVED_CONFIG.has_dose_axis:
         replicate_group_cols.append(RESOLVED_CONFIG.concentration_col)
@@ -1235,12 +1233,10 @@ def _(
 
     fig_sc09.tight_layout()
     _sc09_path = FIGS_DIR / "sc09_within_group_variability.png"
-    if _sc09_path.exists() and not OVERWRITE_EXISTING_OUTPUTS:
-        print(f"ℹ Existing SC-09 figure protected; current figure is displayed but not written: {_sc09_path}")
-    else:
-        _figure_action = "replaced" if _sc09_path.exists() else "created"
-        fig_sc09.savefig(_sc09_path, dpi=150, bbox_inches="tight")
-        print(f"✓ SC-09 figure {_figure_action} and displayed: {_sc09_path} ({_sc09_path.stat().st_size:,} bytes)")
+    _status = save_figure_protected(
+        fig_sc09, _sc09_path, overwrite=OVERWRITE_EXISTING_OUTPUTS, dpi=150, bbox_inches="tight"
+    )
+    print(f"✓ SC-09 figure {_status} and displayed: {_sc09_path}")
     fig_sc09
     return corr_df, cv_summary, low_correlation, sc09_status, variability_combined
 

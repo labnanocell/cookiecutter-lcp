@@ -212,7 +212,7 @@ def _(mo):
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
-    results. Existing figures and the provenance file are kept without any comparison.
+    results. Figures follow the same rule. The provenance file is kept without any comparison.
     """)
     return
 
@@ -1034,7 +1034,7 @@ def _(
             _figure_path = _grouping_figures_dir / f"{_metric_name}_heatmap.png"
             _figure_status = (
                 "replaced" if _figure_path.exists() and CONFIG.overwrite_existing_outputs
-                else "preserved" if _figure_path.exists()
+                else "unchanged" if _figure_path.exists()
                 else "created"
             )
             _fig = plot_fingerprint_heatmap(
@@ -1122,7 +1122,7 @@ def _(
     def _figure_status(path):
         if not path.exists():
             return "created"
-        return "replaced" if CONFIG.overwrite_existing_outputs else "preserved"
+        return "replaced" if CONFIG.overwrite_existing_outputs else "unchanged"
 
     for _grouping_level in RADAR_GROUPINGS:
         if _grouping_level not in fingerprint_matrices:

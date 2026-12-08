@@ -154,7 +154,7 @@ def _(Path, mo, print):
     from hca_pipeline.activity import write_activity_outputs
     from hca_pipeline.config import ExperimentConfig
     from hca_pipeline.feature_select import infer_feature_cols
-    from hca_pipeline.io import write_csv_protected, write_summary_table_protected
+    from hca_pipeline.io import save_figure_protected, write_csv_protected, write_summary_table_protected
     from hca_pipeline.metrics_qc import (
         crossvalidate_scratch_vs_copairs_map,
         generate_go_nogo_dashboard,
@@ -192,6 +192,7 @@ def _(Path, mo, print):
         run_per_plate_qc,
         run_time_course,
         run_treatment_vs_control,
+        save_figure_protected,
         write_activity_outputs,
         write_summary_table_protected,
     )
@@ -863,16 +864,13 @@ def _(
 
 
 @app.cell
-def _(CONFIG, FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, plot_per_plate_qc, print, qc_result):
+def _(CONFIG, FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, plot_per_plate_qc, print, qc_result, save_figure_protected):
     _output_path = FIGS_DIR / "app_a_per_plate_qc.png"
-    _existed = _output_path.exists()
-    _write_path = None if _existed and not OVERWRITE_EXISTING_OUTPUTS else str(_output_path)
-    _figure = plot_per_plate_qc(qc_result, CONFIG.plate_col, output_path=_write_path)
-    print(
-        f"ℹ Existing figure protected; current figure displayed but not written: {_output_path}"
-        if _write_path is None
-        else f"✓ Figure {'replaced' if _existed else 'created'} and displayed: {_output_path}"
+    _figure = plot_per_plate_qc(qc_result, CONFIG.plate_col)
+    _status = save_figure_protected(
+        _figure, _output_path, overwrite=OVERWRITE_EXISTING_OUTPUTS, dpi=150, bbox_inches="tight"
     )
+    print(f"✓ Figure {_status} and displayed: {_output_path}")
     _figure
     return
 
@@ -936,17 +934,16 @@ def _(
 
 
 @app.cell
-def _(FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, batch_result, plot_cross_plate_batch, print):
+def _(FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, batch_result, plot_cross_plate_batch, print, save_figure_protected):
     _output_path = FIGS_DIR / "app_b_cross_plate_batch.png"
-    _write_path = None if _output_path.exists() and not OVERWRITE_EXISTING_OUTPUTS else str(_output_path)
-    _figure = plot_cross_plate_batch(batch_result, output_path=_write_path)
-    print(
-        "ℹ Figure skipped: cross-plate analysis is not applicable."
-        if _figure is None
-        else f"ℹ Existing figure protected; current figure displayed but not written: {_output_path}"
-        if _write_path is None
-        else f"✓ Figure written and displayed: {_output_path}"
-    )
+    _figure = plot_cross_plate_batch(batch_result)
+    if _figure is None:
+        print("ℹ Figure skipped: cross-plate analysis is not applicable.")
+    else:
+        _status = save_figure_protected(
+            _figure, _output_path, overwrite=OVERWRITE_EXISTING_OUTPUTS, dpi=150, bbox_inches="tight"
+        )
+        print(f"✓ Figure {_status} and displayed: {_output_path}")
     _figure
     return
 
@@ -999,17 +996,16 @@ def _(CONFIG, NULL_SIZE, RANDOM_STATE, df, feat_cols, print, run_dose_response):
 
 
 @app.cell
-def _(FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, dose_result, plot_dose_response, print):
+def _(FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, dose_result, plot_dose_response, print, save_figure_protected):
     _output_path = FIGS_DIR / "app_c_dose_response.png"
-    _write_path = None if _output_path.exists() and not OVERWRITE_EXISTING_OUTPUTS else str(_output_path)
-    _figure = plot_dose_response(dose_result, output_path=_write_path)
-    print(
-        "ℹ Figure skipped: dose-response analysis is not applicable."
-        if _figure is None
-        else f"ℹ Existing figure protected; current figure displayed but not written: {_output_path}"
-        if _write_path is None
-        else f"✓ Figure written and displayed: {_output_path}"
-    )
+    _figure = plot_dose_response(dose_result)
+    if _figure is None:
+        print("ℹ Figure skipped: dose-response analysis is not applicable.")
+    else:
+        _status = save_figure_protected(
+            _figure, _output_path, overwrite=OVERWRITE_EXISTING_OUTPUTS, dpi=150, bbox_inches="tight"
+        )
+        print(f"✓ Figure {_status} and displayed: {_output_path}")
     _figure
     return
 
@@ -1212,17 +1208,16 @@ def _(CONFIG, mo, qc_result, tvc_result):
 
 
 @app.cell
-def _(FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, plot_treatment_vs_control, print, tvc_result):
+def _(FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, plot_treatment_vs_control, print, tvc_result, save_figure_protected):
     _output_path = FIGS_DIR / "app_d_treatment_vs_control.png"
-    _write_path = None if _output_path.exists() and not OVERWRITE_EXISTING_OUTPUTS else str(_output_path)
-    _figure = plot_treatment_vs_control(tvc_result, output_path=_write_path)
-    print(
-        "ℹ Figure skipped: no condition has two or more wells."
-        if _figure is None
-        else f"ℹ Existing figure protected; current figure displayed but not written: {_output_path}"
-        if _write_path is None
-        else f"✓ Figure written and displayed: {_output_path}"
-    )
+    _figure = plot_treatment_vs_control(tvc_result)
+    if _figure is None:
+        print("ℹ Figure skipped: no condition has two or more wells.")
+    else:
+        _status = save_figure_protected(
+            _figure, _output_path, overwrite=OVERWRITE_EXISTING_OUTPUTS, dpi=150, bbox_inches="tight"
+        )
+        print(f"✓ Figure {_status} and displayed: {_output_path}")
     _figure
     return
 
@@ -1275,17 +1270,16 @@ def _(
 
 
 @app.cell
-def _(FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, plot_time_course, print, time_result):
+def _(FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, plot_time_course, print, time_result, save_figure_protected):
     _output_path = FIGS_DIR / "section8_time_course.png"
-    _write_path = None if _output_path.exists() and not OVERWRITE_EXISTING_OUTPUTS else str(_output_path)
-    _figure = plot_time_course(time_result, output_path=_write_path)
-    print(
-        "ℹ Figure skipped: time-course analysis is not applicable."
-        if _figure is None
-        else f"ℹ Existing figure protected; current figure displayed but not written: {_output_path}"
-        if _write_path is None
-        else f"✓ Figure written and displayed: {_output_path}"
-    )
+    _figure = plot_time_course(time_result)
+    if _figure is None:
+        print("ℹ Figure skipped: time-course analysis is not applicable.")
+    else:
+        _status = save_figure_protected(
+            _figure, _output_path, overwrite=OVERWRITE_EXISTING_OUTPUTS, dpi=150, bbox_inches="tight"
+        )
+        print(f"✓ Figure {_status} and displayed: {_output_path}")
     _figure
     return
 
@@ -1407,15 +1401,13 @@ def _(dashboard, mo):
 
 
 @app.cell
-def _(FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, dashboard, plot_go_nogo_dashboard, print):
+def _(FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, dashboard, plot_go_nogo_dashboard, print, save_figure_protected):
     _output_path = FIGS_DIR / "section9_go_nogo_dashboard.png"
-    _write_path = None if _output_path.exists() and not OVERWRITE_EXISTING_OUTPUTS else str(_output_path)
-    _figure = plot_go_nogo_dashboard(dashboard, output_path=_write_path)
-    print(
-        f"ℹ Existing figure protected; current figure displayed but not written: {_output_path}"
-        if _write_path is None
-        else f"✓ Figure written and displayed: {_output_path}"
+    _figure = plot_go_nogo_dashboard(dashboard)
+    _status = save_figure_protected(
+        _figure, _output_path, overwrite=OVERWRITE_EXISTING_OUTPUTS, dpi=150, bbox_inches="tight"
     )
+    print(f"✓ Figure {_status} and displayed: {_output_path}")
     _figure
     return
 
@@ -1432,7 +1424,7 @@ def _(mo):
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
-    results. Existing figures and the provenance file are kept without any comparison.
+    results. Figures follow the same rule. The provenance file is kept without any comparison.
     """)
     return
 

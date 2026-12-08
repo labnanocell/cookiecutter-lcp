@@ -450,7 +450,8 @@ def pretty_feature(col: str, with_units: bool = True) -> str:
 # --------------------------------------------------------------------------- saving
 def save_figure(fig, stem, formats=("pdf", "png"), dpi: int | None = None, overwrite: bool = True) -> list[Path]:
     """Save with reproducible metadata (no timestamps). Never uses bbox_inches='tight'.
-    overwrite=False leaves files that already exist untouched (pipelines with an overwrite policy)."""
+    overwrite=False never replaces a file: it raises FileExistsError if the new figure differs
+    (pipelines with an overwrite policy)."""
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     meta = {"pdf": {"CreationDate": None, "Creator": "pubfig"}, "png": {"Software": None},
@@ -458,18 +459,24 @@ def save_figure(fig, stem, formats=("pdf", "png"), dpi: int | None = None, overw
     out = []
     for fmt in formats:
         p = stem.with_suffix(f".{fmt}")
-        if p.exists() and not overwrite:
-            out.append(p)
-            continue
-        fig.savefig(p, format=fmt, dpi=dpi or mpl.rcParams["savefig.dpi"], metadata=meta.get(fmt))
-        if fmt == "png":  # matplotlib writes RGBA; several journals reject alpha channels
-            try:
-                from PIL import Image
-                with Image.open(p) as im:
-                    rgb, d = im.convert("RGB"), im.info.get("dpi")
-                rgb.save(p, dpi=d)
-            except ImportError:
-                pass
+
+        def write(target, fmt=fmt):
+            with mpl.rc_context({"svg.hashsalt": "pubfig"}):
+                fig.savefig(target, format=fmt, dpi=dpi or mpl.rcParams["savefig.dpi"], metadata=meta.get(fmt))
+            if fmt == "png":  # matplotlib writes RGBA; several journals reject alpha channels
+                try:
+                    from PIL import Image
+                    with Image.open(target) as im:
+                        rgb, d = im.convert("RGB"), im.info.get("dpi")
+                    rgb.save(target, dpi=d)
+                except ImportError:
+                    pass
+
+        if overwrite:
+            write(p)
+        else:  # imported here, so that this file also runs on its own
+            from hca_pipeline.io import _same_figure, _write_protected
+            _write_protected(p, write, _same_figure, overwrite=False)
         out.append(p)
     return out
 
@@ -480,7 +487,7 @@ def export(make_fig, stem: str, *args, outdir="figures", formats=("pdf", "svg", 
     notebook. The explained figure is left open, so the notebook displays it; the function returns
     None unless return_fig=True (a returned Figure would also print its repr in the cell).
 
-    overwrite=False keeps files that already exist (the figure is still built, shown and audited).
+    overwrite=False never replaces a file and raises FileExistsError if the new figure differs.
 
     make_fig(*args, **kwargs) must create and return a figure using new_figure() and call
     explain_text(...) for the headline and how-to-read guide."""

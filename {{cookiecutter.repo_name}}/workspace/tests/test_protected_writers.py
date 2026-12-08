@@ -12,7 +12,9 @@ import numpy as np
 import pandas as pd
 
 from hca_pipeline.io import (
+    save_figure_protected,
     write_csv_protected,
+    write_model_protected,
     write_parquet_protected,
     write_summary_table_protected,
 )
@@ -129,6 +131,41 @@ class ProtectedWriterTests(unittest.TestCase):
         self.assertEqual(write_summary_table_protected(passed, path, overwrite=False), "unchanged")
         with self.assertRaises(FileExistsError):
             write_summary_table_protected(failed, path, overwrite=False)
+
+
+class FigureAndModelTests(unittest.TestCase):
+    """Figures and models follow the same rule as tables."""
+
+    def check(self, save, first, changed, name):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / name
+            self.assertEqual(save(first, path, overwrite=False), "created")
+            original = path.read_bytes()
+            self.assertEqual(save(first, path, overwrite=False), "unchanged")
+            with self.assertRaisesRegex(FileExistsError, name):
+                save(changed, path, overwrite=False)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(save(changed, path, overwrite=True), "replaced")
+            self.assertNotEqual(path.read_bytes(), original)
+
+    def test_figures(self):
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        figures = []
+        for values in ([1, 2, 3], [1, 2, 4]):
+            figure, axis = plt.subplots(figsize=(2, 2))
+            axis.plot(values)
+            figures.append(figure)
+        self.addCleanup(plt.close, "all")
+        for name in ("plot.png", "plot.pdf", "plot.svg"):
+            with self.subTest(name=name):
+                self.check(save_figure_protected, *figures, name)
+
+    def test_models(self):
+        self.check(write_model_protected, {"weights": np.arange(3.0)}, {"weights": np.arange(1, 4.0)}, "model.pkl")
 
 
 if __name__ == "__main__":

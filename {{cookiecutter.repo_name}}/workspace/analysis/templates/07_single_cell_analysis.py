@@ -192,7 +192,7 @@ def _(mo):
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
-    results. Existing figures and the provenance file are kept without any comparison.
+    results. Figures follow the same rule. The provenance file is kept without any comparison.
     """)
     return
 

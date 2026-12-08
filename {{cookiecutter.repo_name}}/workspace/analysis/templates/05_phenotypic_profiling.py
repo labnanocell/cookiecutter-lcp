@@ -105,7 +105,6 @@ def _():
     from dataclasses import replace
     from pathlib import Path
 
-    import joblib
     import matplotlib.pyplot as plt
     import numpy as np
     import pandas as pd
@@ -139,7 +138,6 @@ def _():
         UMAP,
         UMAP_OK,
         datetime,
-        joblib,
         json,
         np,
         pd,
@@ -186,7 +184,7 @@ def _(Path):
     from hca_pipeline.activity import load_activity_gate
     from hca_pipeline.config import ExperimentConfig
     from hca_pipeline.feature_select import infer_feature_cols
-    from hca_pipeline.io import write_csv_protected
+    from hca_pipeline.io import save_figure_protected, write_csv_protected, write_model_protected
     from hca_pipeline.metadata import CELL_COUNT_METADATA_COLUMN
     from hca_pipeline.metrics_qc import copairs_compute_map
     from hca_pipeline.modelling import (
@@ -220,6 +218,8 @@ def _(Path):
         scatter_panel,
         validate_output_path,
         write_csv_protected,
+        save_figure_protected,
+        write_model_protected,
     )
 
 
@@ -236,8 +236,8 @@ def _(mo):
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
-    results. Existing saved models, provenance files and some figures are kept without
-    any comparison.
+    results. Saved models and most figures follow the same rule. Provenance files are
+    kept without any comparison, and some figures are always written again.
     """)
     return
 
@@ -1808,16 +1808,17 @@ def _(
     UMAP_OK,
     df_gated,
     gate_keep,
-    joblib,
     meta_cols,
     mo,
     negcon_gated,
     pd,
     plt,
     run_modelling_space,
+    save_figure_protected,
     scatter_panel,
     validate_output_path,
     write_csv_protected,
+    write_model_protected,
 ):
     def _export_with_full_metadata(values, columns, directories_key, filename, extra=None):
         """Re-export a coordinate/label array with the full Metadata_* column set
@@ -1833,19 +1834,10 @@ def _(
         return write_csv_protected(out_df, path, overwrite=OVERWRITE_EXISTING_OUTPUTS)
 
     def _save_figure_protected(fig, path, **kwargs):
-        existed = path.exists()
-        if existed and not OVERWRITE_EXISTING_OUTPUTS:
-            print(f"  ↳ {path.name} unchanged (existing figure preserved)")
-            return "unchanged"
-        fig.savefig(path, **kwargs)
-        return "replaced" if existed else "created"
+        return save_figure_protected(fig, path, overwrite=OVERWRITE_EXISTING_OUTPUTS, **kwargs)
 
     def _dump_model_protected(model, path):
-        if path.exists() and not OVERWRITE_EXISTING_OUTPUTS:
-            print(f"  ↳ {path.name} unchanged (existing model preserved)")
-            return "unchanged"
-        joblib.dump(model, path)
-        return "saved"
+        return write_model_protected(model, path, overwrite=OVERWRITE_EXISTING_OUTPUTS)
 
     analysis_results = {}
     _figures_to_display = []
@@ -3453,6 +3445,7 @@ def _(
     graph_knn_neighbors_input,
     kneighbors_graph,
     np,
+    pdist,
     rbf_kernel,
     similarity_matrices,
 ):
@@ -3469,8 +3462,13 @@ def _(
     _knn_symmetric = (_knn_graph + _knn_graph.T) > 0
     knn_graph_affinity = np.asarray(_knn_symmetric.astype(float).todense())
 
+    # RBF width from the median squared distance. The scikit-learn default (gamma=1)
+    # makes almost every similarity zero for profiles with many features, and then the
+    # spectral clusters are arbitrary and change from run to run.
+    rbf_gamma = 1.0 / (float(np.median(pdist(X_gated, "sqeuclidean"))) or 1.0)
+
     graph_affinities = {
-        "rbf": rbf_kernel(X_gated),
+        "rbf": rbf_kernel(X_gated, gamma=rbf_gamma),
         "knn_graph": knn_graph_affinity,
         "cosine": (similarity_matrices["cosine"] + 1) / 2,
         "pearson": (similarity_matrices["pearson"] + 1) / 2,
@@ -3480,7 +3478,7 @@ def _(
         print(
             f"ℹ k-NN neighbors reduced to {_n_neighbors} because only {X_gated.shape[0]} wells are available."
         )
-    return (graph_affinities,)
+    return (graph_affinities, rbf_gamma,)
 
 
 @app.cell
@@ -3561,6 +3559,7 @@ def _(
     graph_n_bootstrap_input,
     np,
     pd,
+    rbf_gamma,
 ):
     # Representative k for the stability check (the sweep above already
     # covers k's effect on cluster quality; this asks a different question —
@@ -3594,6 +3593,7 @@ def _(
                 _mean_ari, _std_ari = _bootstrap_stability(
                     lambda Z, _mode=_affinity_mode: SpectralClustering(
                         n_clusters=_k_stability, random_state=RANDOM_STATE, affinity=_mode,
+                        gamma=rbf_gamma,  # ignored by the nearest-neighbor affinity
                     ).fit_predict(Z)
                 )
         except Exception as exc:

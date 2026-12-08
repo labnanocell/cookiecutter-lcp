@@ -212,7 +212,7 @@ class CropAndDnaFigureTests(unittest.TestCase):
 
 
 class ExportTests(unittest.TestCase):
-    def test_same_input_gives_identical_files_and_overwrite_false_keeps_existing(self):
+    def test_same_input_gives_identical_files_and_overwrite_false_never_replaces(self):
         sites = site_fixture()
         pf.use_style("generic", explain=True)
         with tempfile.TemporaryDirectory() as tmp:
@@ -223,13 +223,13 @@ class ExportTests(unittest.TestCase):
             pf.export(fig_image_qc_distributions, "dist", sites, ["AOGFP", "AOPI"], -5.0, 1.0, outdir=out, formats=("png",))
             self.assertEqual(first, (out / "dist.png").read_bytes())
             plt.close("all")
-            (out / "dist.png").write_bytes(b"keep me")
-            pf.export(
-                fig_image_qc_distributions, "dist", sites, ["AOGFP", "AOPI"], -5.0, 1.0,
-                outdir=out, formats=("png",), overwrite=False,
-            )
-            self.assertEqual((out / "dist.png").read_bytes(), b"keep me")
-            self.assertTrue((out / "dist_explained.png").exists())
+            again = dict(outdir=out, formats=("png",), overwrite=False)
+            pf.export(fig_image_qc_distributions, "dist", sites, ["AOGFP", "AOPI"], -5.0, 1.0, **again)
+            self.assertEqual(first, (out / "dist.png").read_bytes())  # same figure: quiet
+            plt.close("all")
+            with self.assertRaisesRegex(FileExistsError, "dist.png"):
+                pf.export(fig_image_qc_distributions, "dist", sites, ["AOGFP", "AOPI"], -3.0, 1.0, **again)
+            self.assertEqual(first, (out / "dist.png").read_bytes())
             plt.close("all")
 
 
