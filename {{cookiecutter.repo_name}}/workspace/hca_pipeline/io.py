@@ -15,6 +15,7 @@ from typing import Callable, Iterable, Sequence
 import filecmp
 import sqlite3
 import tempfile
+from contextlib import closing
 
 import numpy as np
 import pandas as pd
@@ -175,7 +176,7 @@ def read_cellprofiler_sqlite(
     """Read and merge a standard CellProfiler SQLite database."""
     path = Path(path)
     progress(f"Opening CellProfiler SQLite: {path.name}")
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:  # closing(), so Windows can delete or replace the file later
         available = {
             row[0].lower(): row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")

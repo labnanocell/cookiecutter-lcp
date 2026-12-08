@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 import warnings
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -122,7 +123,8 @@ def write_sqlite(path: Path, tables: dict[str, pd.DataFrame]) -> None:
     tables : dict of str to pandas.DataFrame
         Table name to table, for example the output of :func:`make_tables`.
     """
-    with sqlite3.connect(path) as con:
+    # closing(): `with sqlite3.connect()` commits but leaves the file open, and Windows cannot delete an open file
+    with closing(sqlite3.connect(path)) as con, con:
         for name, frame in tables.items():
             frame.to_sql(name, con, index=False)
 
