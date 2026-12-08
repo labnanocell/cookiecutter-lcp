@@ -36,6 +36,11 @@ def _(mo):
     evidence-based uncorrected-vs-Harmony comparison. NB05 owns the canonical
     interpretable fingerprint outputs.
 
+    **Windows:** Harmony needs the package harmonypy, which has no ready-made Windows package.
+    A plain `pixi install` cannot build it on Windows. Install the environment with
+    `scripts\install_windows.bat` (needs Visual Studio with the ClangCL compiler). If harmonypy
+    is not installed, remove "harmony" from the modelling spaces below, or Section 5 stops with an error.
+
     ### Analysis sections
     | Section | Method | Purpose |
     |---------|--------|---------|
@@ -1583,7 +1588,8 @@ def _(
             except ImportError as _error:
                 raise ImportError(
                     "Harmony analysis was requested, but harmonypy is not installed. "
-                    "Add harmonypy to the Pixi environment and rerun."
+                    "Remove 'harmony' from the modelling spaces, or install harmonypy: on Windows, "
+                    "run scripts\\install_windows.bat (needs Visual Studio with ClangCL); elsewhere, run `pixi install`."
                 ) from _error
             print(f"Running Harmony across {_n_harmony_batches} plates...")
             _harmony_result = hm.run_harmony(
