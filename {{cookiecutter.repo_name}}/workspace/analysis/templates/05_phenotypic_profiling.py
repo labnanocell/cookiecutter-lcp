@@ -323,7 +323,7 @@ def _(mo, run_compact_fingerprint_preview_input):
             "Use NB02 mad_robustize values directly (recommended)": "mad_robustize_direct",
             "Apply an additional global StandardScaler (sensitivity/legacy)": "global_standard_scaler",
         },
-        value="mad_robustize_direct",
+        value="Use NB02 mad_robustize values directly (recommended)",
         label="Feature weighting before PCA",
     )
     n_pca_components_input = mo.ui.number(value=50, start=2, stop=500, label="PCA components")
