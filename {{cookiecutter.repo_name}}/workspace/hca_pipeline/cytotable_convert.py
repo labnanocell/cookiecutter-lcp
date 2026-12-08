@@ -16,7 +16,8 @@ preset
     A saved set of CytoTable settings for one data layout: which tables hold cells, nuclei and
     cytoplasm, and which columns identify an object.
 join
-    The step that combines the Image, Cells, Cytoplasm and Nuclei tables into one row per cell.
+    The step that combines the Image, Cells, Cytoplasm and Nuclei tables into one row per cell. The
+    columns that link a cytoplasm to its nucleus depend on the pipeline (see ``io.nucleus_link``).
 
 CytoTable has one preset for each CellProfiler export module:
 
@@ -53,7 +54,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .io import SQLITE_SUFFIXES
+from .io import SQLITE_SUFFIXES, nucleus_link
 
 # CytoTable and Parsl are imported inside the functions that convert: `import parsl` fails on Windows
 # (issue #20), and the reading helpers below, used by NB01 and NB04, need neither package.
@@ -83,7 +84,7 @@ JOIN read_parquet('per_cells.parquet') AS cells
  AND cells.Cells_Number_Object_Number = cytoplasm.Cytoplasm_Parent_Cells
 JOIN read_parquet('per_nuclei.parquet') AS nuclei
   ON nuclei.Metadata_ImageNumber = cytoplasm.Metadata_ImageNumber
- AND nuclei.Nuclei_Number_Object_Number = cytoplasm.Cytoplasm_Parent_Nuclei
+ AND {nucleus_link}
 JOIN (SELECT Metadata_ImageNumber AS ImageNumber, {plate} AS Image_Metadata_Plate,
              COLUMNS(c -> c NOT IN ('Metadata_ImageNumber', 'Image_Metadata_Plate'))
       FROM read_parquet('per_image.parquet')) AS image
@@ -104,7 +105,7 @@ JOIN read_parquet('cells.parquet') AS cells
  AND cells.Metadata_ObjectNumber = cytoplasm.Metadata_Cytoplasm_Parent_Cells
 JOIN read_parquet('nuclei.parquet') AS nuclei
   ON nuclei.Metadata_ImageNumber = cytoplasm.Metadata_ImageNumber
- AND nuclei.Metadata_ObjectNumber = cytoplasm.Metadata_Cytoplasm_Parent_Nuclei
+ AND {nucleus_link}
 JOIN ({image_columns} FROM read_parquet('image.parquet')) AS image
   ON image.ImageNumber = cytoplasm.Metadata_ImageNumber
 """
@@ -470,7 +471,9 @@ def _convert_with_cytotable(
                 source_datatype=kind,
                 preset=f"cellprofiler_{kind}",
                 joins=(
-                    SQLITE_JOIN.format(plate=_plate_sql(name)) if kind == "sqlite" else _csv_join(source, name)
+                    SQLITE_JOIN.format(plate=_plate_sql(name), nucleus_link=_nucleus_join(source, kind))
+                    if kind == "sqlite"
+                    else _csv_join(source, name)
                 ),
                 chunk_size=chunk_size,
                 # Threads instead of separate processes. Parsl (the task runner CytoTable uses) writes its
@@ -489,6 +492,7 @@ def _convert_with_cytotable(
             raise TypeError(
                 f"CytoTable returned {type(result).__name__}, expected the path of one Parquet file."
             )
+        _check_one_row_per_object(Path(result))
         os.replace(result, final)
     finally:
         # stop parsl before the caller deletes the folder it writes to
@@ -521,7 +525,7 @@ def _convert_with_duckdb(source: Path, kind: str, name: str, final: Path, work: 
         if missing:
             raise ValueError(f"{source} has no table {', '.join(missing)} (CellProfiler ExportToDatabase).")
         readers = {f"per_{t}": f"sqlite_scan({_sql_text(source)}, {_sql_text(tables[f'per_{t}'])})" for t in CSV_TABLES}
-        join = SQLITE_JOIN.format(plate=_plate_sql(name))
+        join = SQLITE_JOIN.format(plate=_plate_sql(name), nucleus_link=_nucleus_join(source, kind))
     else:
         files = {p.stem.lower(): p for p in source.glob("*.csv")}
         readers = {t: f"read_csv_auto({_sql_text(files[t])}, header=TRUE, delim=',')" for t in CSV_TABLES}
@@ -547,6 +551,7 @@ def _convert_with_duckdb(source: Path, kind: str, name: str, final: Path, work: 
             f"COPY (SELECT {ordered} FROM ({query}) ORDER BY ImageNumber, Cells_Number_Object_Number) "
             f"TO {_sql_text(work / final.name)} (FORMAT parquet)"
         )
+    _check_one_row_per_object(work / final.name)
     os.replace(work / final.name, final)
 
 
@@ -642,8 +647,53 @@ def _csv_join(folder: Path, name: str) -> str:
     # return the join query with the image query filled in. The query renames ImageQuality_* columns only if Image.csv has them.
     return CSV_JOIN.format(
         image_columns=CSV_IMAGE_COLUMNS.format(plate=_plate_sql(name))
-        + (CSV_IMAGE_QUALITY if has_quality else "")
+        + (CSV_IMAGE_QUALITY if has_quality else ""),
+        nucleus_link=_nucleus_join(folder, "csv"),
     )
+
+
+def _nucleus_join(source: Path, kind: str) -> str:
+    """Return the SQL condition that joins each cytoplasm to its own nucleus in one run.
+
+    The columns come from :func:`hca_pipeline.io.nucleus_link`, with the names CytoTable gives them:
+    ``nuclei.Nuclei_Number_Object_Number = cytoplasm.Cytoplasm_Parent_Nuclei`` (SQLite) or
+    ``... = cytoplasm.Metadata_Cytoplasm_Parent_Nuclei`` (CSV) for most pipelines, and
+    ``nuclei.Nuclei_Parent_NucleiWithBorders = cytoplasm.Cytoplasm_Parent_NucleiWithBorders`` when the
+    nuclei were filtered and numbered again (issue #22).
+    """
+    if kind == "sqlite":
+        with closing(sqlite3.connect(source)) as db:  # closing(), so Windows can delete the file later
+            tables = {t.lower(): t for (t,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            cytoplasm, nuclei = (
+                [row[1] for row in db.execute(f"PRAGMA table_info({_sql_name(tables[t])})")]
+                for t in ("per_cytoplasm", "per_nuclei")
+            )
+    else:
+        files = {p.stem.lower(): p for p in source.glob("*.csv")}
+        cytoplasm, nuclei = (list(pd.read_csv(files[t], nrows=0).columns) for t in ("cytoplasm", "nuclei"))
+    cytoplasm_column, nuclei_column = nucleus_link(cytoplasm, nuclei)
+
+    def name(column: str, table: str) -> str:
+        # SQLite columns carry the table name; CSV columns get CytoTable's name for them
+        return _sql_name(_cytotable_column_name(column if kind == "csv" else f"{table}_{column}", table, kind))
+
+    return f"nuclei.{name(nuclei_column, 'Nuclei')} = cytoplasm.{name(cytoplasm_column, 'Cytoplasm')}"
+
+
+def _check_one_row_per_object(path: Path) -> None:
+    """Raise if a cell or a nucleus is in more than one row of a converted run.
+
+    The SQL join, unlike the pandas reader, does not check that each cytoplasm finds at most one
+    nucleus. Two nuclei with the same link number would give their cell two rows.
+    """
+    columns = ["ImageNumber", "Cells_Number_Object_Number", "Nuclei_Number_Object_Number"]
+    table = pq.read_table(path, columns=columns).to_pandas()
+    for column in columns[1:]:
+        if table.duplicated(["ImageNumber", column]).any():
+            raise ValueError(
+                f"{path.name}: some {column.split('_')[0].lower()} are in more than one row, so the nucleus of "
+                "a cytoplasm is not clear. Check the Parent_ columns of the Cytoplasm and Nuclei tables."
+            )
 
 
 def _reset_parsl() -> None:
