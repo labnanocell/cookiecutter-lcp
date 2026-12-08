@@ -336,6 +336,10 @@ Otherwise NB02 computes the step again and prints the reason.
 | `per_well_normalized` | all of the above, and the negative-control values, the normalization control, and the missing-value, MAD and magnitude thresholds |
 | `per_well_features_selected` | all of the above, and the feature-selection operations |
 
+NB02 saves the normalization control, the manual well exclusions and its thresholds in
+`experiment_config.json` and fills them in again in the next session, so an excluded well
+stays excluded until you delete its line.
+
 - A missing or unreadable settings file, or a checkpoint whose size changed after it was
   written, also means: compute again. A run that stops while it writes a file leaves no
   settings file for it.

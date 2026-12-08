@@ -177,6 +177,10 @@ def _(mo):
     loaded automatically. Most NB02 parameters have safe defaults and are
     available under **Advanced settings** only when they need review.
 
+    The normalization reference, the thresholds and the manual well exclusions are
+    saved in `experiment_config.json` and filled in again in the next session.
+    Delete a line from the exclusions box to bring that well back.
+
     **Overwrite existing outputs** is off by default. Then a rerun keeps a result
     table that has the same content. If the new table is different, the notebook
     stops with an error that names the file. Turn the setting on to replace old
@@ -224,7 +228,11 @@ def _(loaded_config, mo):
     )
     norm_control_input = mo.ui.dropdown(
         options=loaded_config.negcon_values or ["negcon"],
-        value=(loaded_config.negcon_values or ["negcon"])[0],
+        value=(
+            loaded_config.norm_control
+            if loaded_config.norm_control in loaded_config.negcon_values
+            else (loaded_config.negcon_values or ["negcon"])[0]
+        ),
         label="Control value to normalize against (must be one of the negative-control values)",
     )
     use_checkpoints_input = mo.ui.checkbox(
@@ -232,26 +240,27 @@ def _(loaded_config, mo):
         label="Reuse on-disk checkpoints when available (skip recomputation)",
     )
     max_missing_fraction_input = mo.ui.number(
-        value=0.20, start=0.0, stop=1.0, step=0.01,
+        value=loaded_config.max_missing_fraction, start=0.0, stop=1.0, step=0.01,
         label="Max fraction of missing values allowed per feature",
     )
     mad_epsilon_input = mo.ui.number(
-        value=1e-3, start=0.0, stop=1.0, step=1e-4,
+        value=loaded_config.mad_epsilon, start=0.0, stop=1.0, step=1e-4,
         label="SC-07b: min negative-control MAD per feature (below this, drop before normalizing)",
     )
     max_normalized_magnitude_input = mo.ui.number(
-        value=100.0, start=1.0, stop=1_000_000.0, step=1.0,
+        value=loaded_config.max_normalized_magnitude, start=1.0, stop=1_000_000.0, step=1.0,
         label="SC-09b: max plausible |normalized feature value| (above this, drop after normalizing)",
     )
     cv_warn_threshold_input = mo.ui.number(
-        value=1.5, start=0.0, stop=100.0, label="Within-group CV warning threshold",
+        value=loaded_config.cv_warn_threshold, start=0.0, stop=100.0,
+        label="Within-group CV warning threshold",
     )
     corr_warn_threshold_input = mo.ui.number(
-        value=0.20, start=0.0, stop=1.0, step=0.01,
+        value=loaded_config.corr_warn_threshold, start=0.0, stop=1.0, step=0.01,
         label="Replicate-correlation warning threshold",
     )
     exclude_wells_input = mo.ui.text_area(
-        value="",
+        value="\n".join(loaded_config.exclude_wells),
         label='Wells to exclude, one "Plate:Well" per line (optional)',
     )
     overwrite_input = mo.ui.checkbox(
@@ -306,8 +315,14 @@ def _(loaded_config, mo):
 @app.cell
 def _(
     REPO_ROOT,
+    corr_warn_threshold_input,
+    cv_warn_threshold_input,
+    exclude_wells_input,
     experiment_id_input,
     loaded_config,
+    mad_epsilon_input,
+    max_missing_fraction_input,
+    max_normalized_magnitude_input,
     negcon_values_input,
     norm_control_input,
     overwrite_input,
@@ -346,6 +361,13 @@ def _(
         negcon_values=NEGCON_VALUES,
         overwrite_existing_outputs=bool(overwrite_input.value),
         save_provenance_history=bool(save_history_input.value),
+        norm_control=NORM_CONTROL,
+        exclude_wells=[_line.strip() for _line in exclude_wells_input.value.splitlines() if _line.strip()],
+        max_missing_fraction=max_missing_fraction_input.value,
+        mad_epsilon=mad_epsilon_input.value,
+        max_normalized_magnitude=max_normalized_magnitude_input.value,
+        cv_warn_threshold=cv_warn_threshold_input.value,
+        corr_warn_threshold=corr_warn_threshold_input.value,
     )
     CONFIG.save(REPO_ROOT)
 
