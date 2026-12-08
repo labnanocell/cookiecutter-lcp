@@ -3109,7 +3109,7 @@ def _(
     _map_csv = RESULTS_DIR / "quality_metrics" / "app_a_per_plate_map.csv"
     if _map_csv.exists():
         _map_df = pd.read_csv(_map_csv)
-        _map_by_treatment = _map_df.groupby("treatment")["mAP_copairs"].mean()
+        _map_by_treatment = _map_df.groupby("treatment")["PC_mAP_copairs"].mean()
 
         _pearson = similarity_matrices["pearson"]
         _labels = df[CONFIG.treatment_col].to_numpy()
