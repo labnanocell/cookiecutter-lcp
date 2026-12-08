@@ -61,9 +61,10 @@ def _(mo):
       retrieve one another. Applications A–C use this meaning. In Application C,
       PC mAP measures replicate consistency *within each dose*; dose ordering is
       assessed separately by SC-21.
-    - **Phenotypic activity (activity mAP):** treatments are retrieved against
-      negative-control references; asks whether a reproducible phenotype is
-      detectable relative to control. Application D uses this meaning.
+    - **Phenotypic activity (activity mAP):** positives are replicate wells of
+      the same treatment and dose, negatives are negative-control wells only;
+      asks whether a reproducible phenotype is detectable relative to control.
+      Application D uses this meaning.
     - **Phenotypic distinctiveness (MoA mAP):** positives share a mechanism of
       action and negatives have a different MoA; asks whether MoA classes are
       separable. **NB03 does not compute MoA mAP**, because no MoA-based positive
@@ -82,7 +83,7 @@ def _(mo):
     | A: Per-plate QC | Does each plate independently show replicate consistency? | SC-19 |
     | B: Cross-plate batch | Do replicates agree across plates? Is there a batch effect? | SC-20 |
     | C: Dose-response | Do increasing doses show consistent ordering? | SC-21 |
-    | D: Treatment vs control | Can treatments be distinguished from negative controls? | SC-22 |
+    | D: Treatment vs control | Can each treatment and dose be distinguished from negative controls? | SC-22 |
 
     Section 8 (time-course) and Application B (cross-plate) run
     conditionally — automatically skipped with an informative message when
@@ -1026,14 +1027,32 @@ def _(mo):
     mo.md(r"""
     ## 7 — Application D: Treatment vs control separation
 
-    **Question:** Can treatment profiles be distinguished from negative
-    controls? For each treatment: **phenotypic-activity mAP** vs negcon
-    (copairs, reference
-    indexing), FDR-corrected p-value, and Cohen's d effect size. **SC-22**:
-    positive-control activity mAP should be high and configured negative-control
-    treatments should remain near the pooled negative-control baseline.
-    Experimental treatments with activity mAP ≈ null are reported as an
-    informative biological result, not a QC failure.
+    **Question:** Which conditions can be distinguished from negative controls?
+
+    **What:** a *condition* is one treatment at one dose (the treatment alone
+    if there is no dose column or the dose is blank). For each condition,
+    copairs computes **phenotypic-activity mAP**: each well ranks the other
+    wells of its condition against the negative-control wells, by cosine
+    similarity. A condition is **active** when its FDR-corrected p-value
+    (q) is below 0.05. Cohen's d gives the effect size. Control wells are
+    references and get no score. A condition with only one well cannot be
+    tested; it is listed with a missing mAP.
+
+    **Reason:** the question is "does this differ from the controls?", so only
+    control wells are negatives. Two treatments with the same phenotype do not
+    count against each other, and doses are not mixed.
+
+    **Assumptions:** profiles are normalized per plate; wells of one condition
+    are replicates (other axes, such as time points or cell types, are pooled);
+    there are enough control wells. With 2 replicates and 4 or fewer control
+    wells, noise is called active far more often than 1 time in 20.
+
+    **SC-22** has two parts. (1) Every positive-control treatment is active at
+    one or more of its doses. (2) A **pseudo-treatment** is not active: on each
+    plate a random half of the negative-control wells (seeded) is labelled as a
+    fake treatment and tested against the other control wells. Inactive tested
+    treatments are listed as INFO, because an inactive compound does not mean
+    the experiment failed.
 
     **Cohen's d and activity mAP answer different questions.** Cohen's d measures
     *effect magnitude* (how big is the change?); activity mAP measures
@@ -1052,14 +1071,13 @@ def _(mo):
     - **Low d + High activity mAP** — small but highly reproducible phenotype: subtle changes, consistently detected.
     - **Low d + Low activity mAP** — no detectable phenotypic signature, or changes indistinguishable from the negative control.
 
-    **How to read SC-22:** this critical control/phenotype check fails when a
-    positive control lacks activity, when a configured negative-control
-    treatment departs from the pooled negative-control baseline. Inactive tested
-    treatments are listed as INFO because an inactive compound does not mean the
-    experiment failed. Missing positive-control evidence is reported as FAIL,
-    never PASS. A failure calls for control-well/platemap
-    review and may justify rerunning with a scientifically supported control
-    definition; it does not justify silently relabeling controls.
+    **How to read SC-22:** a FAIL means that a positive control is not active,
+    that the fake treatment made from control wells is called active, or that
+    one of the two could not be evaluated (never a PASS). Review the control
+    wells and the platemap. A PASS of the fake treatment is weak evidence: with
+    6 or more control wells a random half is very rarely called active. With
+    only 4 control wells it happens by chance in about 1 run in 5. Do not
+    change the seed to get a PASS, and do not silently relabel controls.
     """)
     return
 
@@ -1078,11 +1096,13 @@ def _(
         df, feat_cols, CONFIG.treatment_col, CONFIG.control_type_col,
         negcon_values=CONFIG.negcon_values, poscon_values=CONFIG.poscon_values,
         plate_col=CONFIG.plate_col, null_size_copairs=NULL_SIZE, seed=RANDOM_STATE,
+        dose_col=CONFIG.concentration_col,
     )
 
-    print("=== Application D: Treatment vs Control ===\n")
+    print("=== Application D: Treatment vs Control (one row per treatment + dose) ===\n")
     print(
         tvc_result["results"]
+        .drop(columns=["is_negcon", "effect_detectability_interpretation"])
         .rename(
             columns={
                 "mAP_vs_negcon": "activity_mAP_vs_negcon",
@@ -1103,14 +1123,14 @@ def _(
         print(f"  [{_status}] {_check['description']}")
     print(f"  Overall: {'PASS' if tvc_result['sc22_status']['sc22_pass'] else 'FAIL'}")
 
-    _non_negcon = tvc_result["results"][~tvc_result["results"]["is_negcon"]]
-    if len(_non_negcon) > 1:
-        print(f"\nCohen's d vs phenotypic-activity mAP correlation: r = {_non_negcon['cohens_d'].corr(_non_negcon['mAP_vs_negcon']):.3f}")
+    _conditions = tvc_result["results"]
+    if _conditions["mAP_vs_negcon"].count() > 1:
+        print(f"\nCohen's d vs phenotypic-activity mAP correlation: r = {_conditions['cohens_d'].corr(_conditions['mAP_vs_negcon']):.3f}")
 
-    print("\n--- Effect magnitude x detectability quadrant (per treatment) ---")
-    for _row in _non_negcon.itertuples(index=False):
+    print("\n--- Effect magnitude x detectability quadrant (per treatment + dose) ---")
+    for _row in _conditions.itertuples(index=False):
         print(
-            f"  {_row.treatment:<20} d={_row.cohens_d:.3f}  activity mAP={_row.mAP_vs_negcon:.3f}  "
+            f"  {_row.condition:<28} d={_row.cohens_d:.3f}  activity mAP={_row.mAP_vs_negcon:.3f}  "
             f"→ {_row.effect_detectability_quadrant}"
         )
     return (tvc_result,)
@@ -1118,16 +1138,14 @@ def _(
 
 @app.cell
 def _(CONFIG, mo, qc_result, tvc_result):
-    _control_profiles = tvc_result["results"][
-        tvc_result["results"]["is_negcon"] | tvc_result["results"]["is_poscon"]
-    ][
+    _control_profiles = tvc_result["results"][tvc_result["results"]["is_poscon"]][
         [
-            "treatment",
+            "condition",
             "control_type",
-            "is_negcon",
-            "is_poscon",
+            "n_wells",
             "mAP_vs_negcon",
             "normalized_mAP",
+            "fdr_p_value",
             "fdr_significant",
             "cohens_d",
             "effect_detectability_quadrant",
@@ -1142,21 +1160,26 @@ def _(CONFIG, mo, qc_result, tvc_result):
     _sc22_failures = sum(
         not _check["pass"] for _check in tvc_result["sc22_status"]["checks"]
     )
+    _pseudo = next(
+        _check for _check in tvc_result["sc22_status"]["checks"]
+        if _check["check"] == "pseudo_treatment"
+    )
     mo.vstack(
         [
             mo.md(
                 f"""
                 ### Integrated control-performance review
 
-                This table brings the control evidence together. SC-19 checks
-                **within-plate consistency**; SC-22 checks **activity relative to
-                the negative-control reference**. A valid positive control should
-                be reproducible and active. A negative-control treatment should
-                remain near the pooled negative-control baseline.
+                SC-19 checks **within-plate consistency**; SC-22 checks
+                **activity relative to the negative-control wells**. The table
+                lists the positive controls (one row per dose): a valid positive
+                control should be reproducible and active. Negative controls are
+                the reference and get no score; the pseudo-treatment tests them.
 
                 - Configured negative controls: {', '.join(f'`{v}`' for v in CONFIG.negcon_values) or 'none'}
                 - Configured positive controls: {', '.join(f'`{v}`' for v in CONFIG.poscon_values) or 'none'}
                 - Plates failing SC-19: **{_sc19_failures}**
+                - {_pseudo['description']}
                 - Failed SC-22 control/activity checks: **{_sc22_failures}**
 
                 If control evidence fails, treat the Go/No-Go result as an
@@ -1176,7 +1199,9 @@ def _(FIGS_DIR, OVERWRITE_EXISTING_OUTPUTS, plot_treatment_vs_control, print, tv
     _write_path = None if _output_path.exists() and not OVERWRITE_EXISTING_OUTPUTS else str(_output_path)
     _figure = plot_treatment_vs_control(tvc_result, output_path=_write_path)
     print(
-        f"ℹ Existing figure protected; current figure displayed but not written: {_output_path}"
+        "ℹ Figure skipped: no condition has two or more wells."
+        if _figure is None
+        else f"ℹ Existing figure protected; current figure displayed but not written: {_output_path}"
         if _write_path is None
         else f"✓ Figure written and displayed: {_output_path}"
     )
@@ -1262,7 +1287,8 @@ def _(mo):
     | **NO-GO** | One or more critical checks fail |
 
     **Critical:** SC-19 (control validation), PR-25% (PR fraction ≥
-    threshold per plate), SC-22 (treatment phenotype detectability).
+    threshold per plate), SC-22 (positive control active, pseudo-treatment
+    not active).
     **Non-critical:** SC-20 (batch effect), SC-21 (dose monotonicity),
     TIME (informational).
     """)
@@ -1557,9 +1583,9 @@ def _(CONFIG, EXPERIMENT_ID, RESULTS_DIR, dashboard, mo, print):
         f"- Treatments: {dashboard['metric_summary']['n_treatments']}",
         f"- Mean PR fraction: {dashboard['metric_summary']['mean_pr_fraction']:.1%}",
         f"- Cross-plate PR: {dashboard['metric_summary']['cross_plate_pr']}",
-        f"- Mean treatment activity mAP: {dashboard['metric_summary']['mean_treatment_map']:.3f}",
-        f"- FDR significant treatments: {dashboard['metric_summary']['n_fdr_significant']}",
-        f"- Positive-control activity mAP: {dashboard['metric_summary']['poscon_map']}",
+        f"- Mean activity mAP (per treatment + dose): {dashboard['metric_summary']['mean_treatment_map']:.3f}",
+        f"- Active conditions (treatment + dose, q < 0.05): {dashboard['metric_summary']['n_fdr_significant']}",
+        f"- Positive-control activity mAP (best dose): {dashboard['metric_summary']['poscon_map']}",
         "\n## Check Details",
     ]
     for _, _row in dashboard["checks"].iterrows():

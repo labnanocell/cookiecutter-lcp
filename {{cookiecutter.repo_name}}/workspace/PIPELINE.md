@@ -78,7 +78,14 @@ Go/No-Go decision based on:
 | PR fraction | PR-25% | Yes | ≥ 25% of treatments pass PR per plate |
 | Batch effect | SC-20 | No | < 30% PR drop cross-plate (meaningful only) |
 | Dose-response | SC-21 | No | Monotonic dose-response for multi-dose treatments (skipped if no dose axis) |
-| Phenotype detectability | SC-22 | Yes | Poscon mAP > 0.5, all treatments show phenotype |
+| Phenotype detectability | SC-22 | Yes | Every positive control is active at one or more doses AND the pseudo-treatment is not active |
+
+**Activity (NB03, Application D).** A *condition* is one treatment at one dose (the treatment alone if
+there is no dose). Its replicate wells are ranked against the negative-control wells only (copairs
+phenotypic-activity mAP); it is *active* when the FDR-corrected p-value is below 0.05. A condition with
+one well cannot be tested. The *pseudo-treatment* is a seeded random half of the negative-control wells
+of each plate, tested against the other half. It should not be active. A pass is weak evidence: with 6 or
+more control wells a random half is very rarely called active (with 4, in about 1 run in 5, by chance).
 
 **NB06 reads NB03's Go/No-Go report** and warns if the experiment received NO-GO.
 

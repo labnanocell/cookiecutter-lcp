@@ -66,6 +66,7 @@ __all__ = [
     "average_precision_for_query",
     "mean_average_precision",
     "copairs_compute_map",
+    "condition_labels",
     "copairs_treatment_vs_control_map",
     "copairs_dose_response_map",
     "detect_dose_response_treatments",
@@ -416,20 +417,74 @@ def copairs_compute_map(
     return copairs_map.apply_fdr_correction(map_scores)
 
 
+def condition_labels(df: pd.DataFrame, treatment_col: str, dose_col: str | None = None) -> pd.Series:
+    """Label each well with its condition: treatment, or ``"treatment | dose"``.
+
+    A well with a blank dose, or an experiment without a dose column
+    (``dose_col=None``), is labelled with the treatment name only.
+    """
+    treatment = df[treatment_col].astype(str)
+    if not dose_col:
+        return treatment
+
+    def _text(dose):
+        if pd.isna(dose) or not str(dose).strip():
+            return ""
+        try:
+            return f" | {float(dose):g}"
+        except ValueError:  # text dose such as "10 ug/mL"
+            return f" | {str(dose).strip()}"
+
+    return treatment + df[dose_col].astype(object).map(_text)
+
+
 def copairs_treatment_vs_control_map(
     df: pd.DataFrame,
     feat_cols: Sequence[str],
     treatment_col: str,
     control_col: str,
     negcon_values: str | Sequence[str],
-    plate_col: str | None = None,
+    dose_col: str | None = None,
     null_size: int = 10000,
     seed: int = 42,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Phenotypic-activity mAP using copairs treatment-vs-control indexing.
+    """Phenotypic-activity mAP of each condition against the negative controls.
 
-    Each negcon well gets a unique reference index; treatments are paired
-    against their matched negcon reference.
+    This is the copairs phenotypic-activity recipe. Each well of a condition
+    (see :func:`condition_labels`) is a query. Its positives are the other
+    wells of the same condition and its negatives are negative-control wells
+    only. Each control well gets its own reference index, so controls are never
+    queries. Plates are pooled, so profiles must be normalized per plate first.
+
+    Parameters
+    ----------
+    df
+        Well-level profiles.
+    feat_cols
+        Feature columns used for cosine similarity.
+    treatment_col, control_col
+        Treatment and control-type columns.
+    negcon_values
+        Values of ``control_col`` that mark negative-control wells.
+    dose_col
+        Dose column, or ``None`` if the experiment has no dose.
+    null_size, seed
+        Size and seed of the copairs null distribution.
+
+    Returns
+    -------
+    map_scores : pandas.DataFrame
+        One row per condition (``Metadata_Condition``) with
+        ``mean_average_precision``, ``mean_normalized_average_precision``,
+        ``p_value`` and ``corrected_p_value`` (Benjamini-Hochberg over all
+        conditions). Conditions with fewer than two wells are not in it.
+    ap_scores : pandas.DataFrame
+        One row per well.
+
+    Raises
+    ------
+    ValueError
+        If there is no negative-control well.
     """
     from copairs import map as copairs_map
     from copairs.matching import assign_reference_index
@@ -437,41 +492,85 @@ def copairs_treatment_vs_control_map(
     if isinstance(negcon_values, str):
         negcon_values = [negcon_values]
 
-    df_work = df.copy()
-    cond_parts = [f"{control_col} == '{v}'" for v in negcon_values]
-    condition = " | ".join(cond_parts)
-
+    df_work = df.reset_index(drop=True)
+    negcon_index = df_work.index[df_work[control_col].isin(negcon_values)]
+    if negcon_index.empty:
+        raise ValueError(
+            f"No negative-control wells: column {control_col!r} has none of {list(negcon_values)}."
+        )
     df_work = assign_reference_index(
-        df_work, condition=condition,
+        df_work, condition=negcon_index,
         reference_col="Metadata_Reference_Index",
         default_value=-1,
     )
+    df_work["Metadata_Condition"] = condition_labels(df_work, treatment_col, dose_col)
 
+    queries = df_work.loc[df_work["Metadata_Reference_Index"] == -1, "Metadata_Condition"]
+    if not queries.duplicated().any():  # copairs raises when there is no positive pair
+        return pd.DataFrame(columns=[
+            "Metadata_Condition", "mean_average_precision",
+            "mean_normalized_average_precision", "p_value", "corrected_p_value",
+        ]), pd.DataFrame()
+
+    pair_cols = ["Metadata_Condition", "Metadata_Reference_Index"]
     meta_cols = list(set(
         [c for c in df_work.columns if c.startswith("Metadata_")]
-        + [treatment_col, control_col, "Metadata_Reference_Index"]
-        + ([plate_col] if plate_col else [])
+        + [treatment_col, control_col]
     ))
     meta = df_work[meta_cols].copy()
     feats = df_work[feat_cols].fillna(0).replace([np.inf, -np.inf], 0).values
 
     ap_scores = copairs_map.average_precision(
         meta=meta, feats=feats,
-        pos_sameby=[treatment_col],
+        pos_sameby=pair_cols,
         pos_diffby=[],
-        neg_sameby=["Metadata_Reference_Index"],
-        neg_diffby=[treatment_col],
+        neg_sameby=[],
+        neg_diffby=pair_cols,
         batch_size=20000, distance="cosine",
         progress_bar=False,
     )
     map_scores = copairs_map.mean_average_precision(
-        ap_scores=ap_scores, sameby=[treatment_col],
+        ap_scores=ap_scores, sameby=["Metadata_Condition"],
         null_size=null_size, threshold=0.05, seed=seed,
         cache_dir=os.environ.get("COPAIRS_CACHE_DIR"),
         progress_bar=False,
     )
-    map_scores = copairs_map.apply_fdr_correction(map_scores)
     return map_scores, ap_scores
+
+
+def _pseudo_treatment_map(
+    df: pd.DataFrame,
+    feat_cols: Sequence[str],
+    treatment_col: str,
+    control_col: str,
+    negcon_values: Sequence[str],
+    plate_col: str | None,
+    null_size: int,
+    seed: int,
+) -> pd.Series | None:
+    """Run the activity test on a fake treatment made from control wells.
+
+    A random half (rounded down) of the negative-control wells of each plate is
+    relabelled and compared with the other control wells. Returns the mAP row
+    of that fake treatment, or ``None`` if fewer than two wells could be picked.
+    """
+    controls = df[df[control_col].isin(negcon_values)].reset_index(drop=True)
+    rng = np.random.default_rng(seed)
+    plates = controls[plate_col] if plate_col else np.zeros(len(controls))
+    picked: list[int] = []
+    for _, wells in controls.groupby(plates):
+        picked.extend(rng.choice(wells.index, size=len(wells) // 2, replace=False))
+    if len(picked) < 2:
+        return None
+
+    for col in (treatment_col, control_col):
+        controls[col] = controls[col].astype(str)
+        controls.loc[picked, col] = "pseudo_treatment"
+    map_scores, _ = copairs_treatment_vs_control_map(
+        controls, feat_cols, treatment_col, control_col, negcon_values,
+        null_size=null_size, seed=seed,
+    )
+    return map_scores.iloc[0]
 
 
 def detect_dose_response_treatments(
@@ -1318,11 +1417,10 @@ def classify_effect_detectability(
     heterogeneous one. Looking at either metric alone can't distinguish
     these cases; the quadrant of (high/low d, high/low activity mAP) can.
 
-    ``map_threshold=0.5`` matches the poscon-separation threshold already
-    used elsewhere in this module (SC-22's "poscon mAP > 0.5" check);
-    ``cohens_d_threshold=0.5`` matches the "medium effect" convention already
-    used as the fingerprint "altered feature" threshold elsewhere in this
-    pipeline (NB04/NB05), so neither threshold is a new, arbitrary choice.
+    ``map_threshold=0.5`` is a descriptive cut-off only (SC-22 decides activity
+    from the FDR-corrected p-value); ``cohens_d_threshold=0.5`` matches the
+    "medium effect" convention already used as the fingerprint "altered
+    feature" threshold elsewhere in this pipeline (NB04/NB05).
 
     Returns ``{"high_d", "high_map", "label", "interpretation"}``.
     """
@@ -1342,107 +1440,161 @@ def run_treatment_vs_control(
     plate_col: str | None = None,
     null_size_copairs: int = 5000,
     seed: int = 42,
+    dose_col: str | None = None,
 ) -> dict[str, Any]:
-    """Application D: can treatment profiles be distinguished from negative controls?"""
+    """Application D: which conditions differ from the negative controls?
+
+    A condition is one treatment at one dose (see :func:`condition_labels`).
+    It is *active* when its activity mAP (see
+    :func:`copairs_treatment_vs_control_map`) has an FDR-corrected p-value
+    below 0.05.
+
+    SC-22 passes when (a) every positive-control treatment is active at one or
+    more of its doses, and (b) a pseudo-treatment made from a random half of
+    the control wells of each plate is not active.
+
+    Parameters
+    ----------
+    df
+        Well-level profiles, normalized per plate.
+    feat_cols
+        Feature columns.
+    treatment_col, control_col
+        Treatment and control-type columns.
+    negcon_values, poscon_values
+        Values of ``control_col`` for negative and positive controls.
+    plate_col
+        Plate column; used to count plates and to draw the pseudo-treatment.
+    null_size_copairs, seed
+        copairs null size, and the seed for the null and the pseudo-treatment.
+    dose_col
+        Dose column, or ``None`` to treat each treatment as one condition.
+
+    Returns
+    -------
+    dict
+        ``results``: one row per condition, controls excluded. Conditions with
+        fewer than two wells have a missing mAP and are not significant.
+        ``map_tvc``: the copairs table. ``sc22_status``: the SC-22 checks.
+    """
     if isinstance(negcon_values, str):
         negcon_values = [negcon_values]
     if isinstance(poscon_values, str):
         poscon_values = [poscon_values]
 
-    trt_to_ctrl = df.groupby(treatment_col)[control_col].first().to_dict()
-
     map_tvc, _ = copairs_treatment_vs_control_map(
-        df, feat_cols, treatment_col, control_col, negcon_values, plate_col,
+        df, feat_cols, treatment_col, control_col, negcon_values, dose_col,
         null_size=null_size_copairs, seed=seed,
     )
+    scores = map_tvc.set_index("Metadata_Condition")
 
     negcon_mask = df[control_col].isin(negcon_values)
     negcon_profiles = df.loc[negcon_mask, feat_cols].fillna(0).values
+    neg_mean = negcon_profiles.mean(axis=0)
+    neg_std = negcon_profiles.std(axis=0)
 
-    cohens_d = {}
-    for trt in df[treatment_col].unique():
-        trt_profiles = df.loc[df[treatment_col] == trt, feat_cols].fillna(0).values
-        trt_mean = trt_profiles.mean(axis=0)
-        neg_mean = negcon_profiles.mean(axis=0)
-        trt_std = trt_profiles.std(axis=0)
-        neg_std = negcon_profiles.std(axis=0)
-        pooled_std = np.sqrt((trt_std ** 2 + neg_std ** 2) / 2)
-        pooled_std[pooled_std == 0] = 1
-        d_per_feature = (trt_mean - neg_mean) / pooled_std
-        cohens_d[trt] = float(np.sqrt(np.mean(d_per_feature ** 2)))
-
-    # BUG FIX: source notebook keyed with literal 'Metadata_Treatment'.
-    cp_map = dict(zip(map_tvc[treatment_col], map_tvc["mean_average_precision"]))
-    cp_norm = dict(zip(map_tvc[treatment_col], map_tvc["mean_normalized_average_precision"]))
-    cp_pval = dict(zip(map_tvc[treatment_col], map_tvc["corrected_p_value"]))
+    queries = df[~negcon_mask]
+    labels = condition_labels(queries, treatment_col, dose_col)
 
     results = []
-    for trt in sorted(cp_map.keys()):
-        ctrl = trt_to_ctrl.get(trt, "unknown")
-        _quadrant = classify_effect_detectability(cohens_d.get(trt, np.nan), cp_map[trt])
+    for condition, wells in queries.groupby(labels):
+        trt_profiles = wells[feat_cols].fillna(0).values
+        pooled_std = np.sqrt((trt_profiles.std(axis=0) ** 2 + neg_std ** 2) / 2)
+        pooled_std[pooled_std == 0] = 1
+        d_per_feature = (trt_profiles.mean(axis=0) - neg_mean) / pooled_std
+        cohens_d = float(np.sqrt(np.mean(d_per_feature ** 2)))
+
+        tested = condition in scores.index
+        map_value = float(scores.at[condition, "mean_average_precision"]) if tested else np.nan
+        q_value = float(scores.at[condition, "corrected_p_value"]) if tested else np.nan
+        if tested:
+            quadrant = classify_effect_detectability(cohens_d, map_value)
+        else:
+            quadrant = {"label": "Not testable (fewer than 2 wells)",
+                        "interpretation": "Activity needs at least two wells of the same condition."}
         results.append({
-            "treatment": trt, "control_type": ctrl,
-            "mAP_vs_negcon": cp_map[trt], "normalized_mAP": cp_norm[trt],
-            "fdr_p_value": cp_pval[trt], "fdr_significant": cp_pval[trt] < 0.05,
-            "cohens_d": cohens_d.get(trt, np.nan),
-            "is_negcon": ctrl in negcon_values,
-            "is_poscon": bool(poscon_values) and ctrl in poscon_values,
-            "effect_detectability_quadrant": _quadrant["label"],
-            "effect_detectability_interpretation": _quadrant["interpretation"],
+            "condition": condition,
+            "treatment": wells[treatment_col].iloc[0],
+            "dose": wells[dose_col].iloc[0] if dose_col else np.nan,
+            "n_wells": len(wells),
+            "n_plates": wells[plate_col].nunique() if plate_col else 1,
+            "control_type": wells[control_col].iloc[0],
+            "mAP_vs_negcon": map_value,
+            "normalized_mAP": float(scores.at[condition, "mean_normalized_average_precision"]) if tested else np.nan,
+            "fdr_p_value": q_value, "fdr_significant": q_value < 0.05,
+            "cohens_d": cohens_d,
+            "is_negcon": False,  # kept for NB03 copies in existing experiments
+            "is_poscon": bool(poscon_values) and bool(wells[control_col].isin(poscon_values).any()),
+            "effect_detectability_quadrant": quadrant["label"],
+            "effect_detectability_interpretation": quadrant["interpretation"],
         })
     results_df = pd.DataFrame(results)
+    results_df = (
+        results_df.assign(_name=results_df["treatment"].astype(str),
+                          _dose=pd.to_numeric(results_df["dose"], errors="coerce"))
+        .sort_values(["_name", "_dose"], kind="stable")
+        .drop(columns=["_name", "_dose"])
+        .reset_index(drop=True)
+    )
 
-    poscon_rows = results_df[results_df["is_poscon"]] if poscon_values else pd.DataFrame()
-    trt_rows = results_df[~results_df["is_negcon"] & ~results_df["is_poscon"]]
+    poscon_rows = results_df[results_df["is_poscon"]]
+    trt_rows = results_df[~results_df["is_poscon"]]
     sc22_checks = []
 
     if len(poscon_rows) > 0:
-        poscon_pass = poscon_rows["mAP_vs_negcon"].min() > 0.5
+        active = poscon_rows.groupby("treatment")["fdr_significant"].any()
+        inactive = active[~active].index.tolist()
         sc22_checks.append({
-            "check": "poscon_separation", "description": "Positive-control activity mAP > 0.5",
-            "value": float(poscon_rows["mAP_vs_negcon"].min()), "threshold": 0.5,
-            "pass": poscon_pass, "critical": True,
+            "check": "poscon_separation",
+            "description": (
+                "Every positive control is active (q < 0.05)" if not inactive
+                else f"Positive control(s) not active (q < 0.05): {inactive}"
+            ),
+            "value": inactive, "threshold": 0.05,
+            "pass": not inactive, "critical": True,
         })
     else:
         sc22_checks.append({
             "check": "poscon_separation",
             "description": "Positive-control activity could not be evaluated because no positive-control profile was found",
             "value": None,
-            "threshold": 0.5,
+            "threshold": 0.05,
             "pass": False,
             "critical": True,
         })
 
-    unexpected_negcon_activity = results_df[
-        results_df["is_negcon"] & (results_df["normalized_mAP"].abs() >= 0.05)
-    ]
+    pseudo = _pseudo_treatment_map(
+        df, feat_cols, treatment_col, control_col, negcon_values, plate_col,
+        null_size=null_size_copairs, seed=seed,
+    )
+    if pseudo is None:
+        pseudo_description = (
+            "Pseudo-treatment could not be built: it needs two or more plates with 2 or more "
+            "negative-control wells, or one plate with 4 or more"
+        )
+        pseudo_q, pseudo_pass = None, False
+    else:
+        pseudo_q = float(pseudo["corrected_p_value"])
+        pseudo_pass = pseudo_q >= 0.05
+        pseudo_description = (
+            f"Pseudo-treatment made from control wells is {'not active' if pseudo_pass else 'ACTIVE'} "
+            f"(mAP = {pseudo['mean_average_precision']:.3f}, q = {pseudo_q:.3f})"
+        )
     sc22_checks.append({
-        "check": "negcon_baseline_activity",
-        "description": (
-            "Negative-control profiles remain near the pooled negative-control baseline"
-            if unexpected_negcon_activity.empty
-            else f"{len(unexpected_negcon_activity)} negative-control treatment(s) show |normalized activity mAP| >= 0.05"
-        ),
-        "value": unexpected_negcon_activity["treatment"].tolist(),
-        "threshold": 0.05,
-        "pass": unexpected_negcon_activity.empty,
-        "critical": True,
+        "check": "pseudo_treatment", "description": pseudo_description,
+        "value": pseudo_q, "threshold": 0.05, "pass": pseudo_pass, "critical": True,
     })
 
-    no_phenotype = trt_rows[trt_rows["normalized_mAP"].abs() < 0.05]
-    if len(no_phenotype) > 0:
-        sc22_checks.append({
-            "check": "no_phenotype_treatments",
-            "description": f"{len(no_phenotype)} treatment(s) with |normalized_mAP| < 0.05",
-            "value": no_phenotype["treatment"].tolist(), "threshold": 0.05,
-            "pass": True, "critical": False,
-        })
-    else:
-        sc22_checks.append({
-            "check": "no_phenotype_treatments",
-            "description": "All treatments show detectable phenotype", "value": 0,
-            "threshold": 0.05, "pass": True, "critical": False,
-        })
+    untested = trt_rows[trt_rows["mAP_vs_negcon"].isna()]
+    inactive_rows = trt_rows[trt_rows["mAP_vs_negcon"].notna() & ~trt_rows["fdr_significant"]]
+    description = f"{len(inactive_rows)} condition(s) not active (q >= 0.05)"
+    if len(untested) > 0:
+        description += f"; {len(untested)} not testable (fewer than 2 wells)"
+    sc22_checks.append({
+        "check": "no_phenotype_treatments", "description": description,
+        "value": inactive_rows["condition"].tolist(), "threshold": 0.05,
+        "pass": True, "critical": False,
+    })
 
     return {
         "results": results_df, "map_tvc": map_tvc,
@@ -1454,22 +1606,24 @@ def run_treatment_vs_control(
 
 
 def plot_treatment_vs_control(tvc_result: dict, output_path: str | None = None):
-    """Visualize Application D results."""
+    """Visualize Application D results. Returns ``None`` if no condition was testable."""
     import os
 
     import matplotlib.pyplot as plt
 
-    results = tvc_result["results"]
-    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+    results = tvc_result["results"].dropna(subset=["mAP_vs_negcon"])
+    if results.empty:
+        return None
+    fig, axes = plt.subplots(1, 3, figsize=(18, max(6, 0.3 * len(results))))
 
     ax = axes[0]
-    plot_df = results[~results["is_negcon"]].sort_values("mAP_vs_negcon", ascending=True)
+    plot_df = results.sort_values("mAP_vs_negcon", ascending=True)
     colors = ["#75A025" if p else "#0279EE" if s else "#FF9400"
               for p, s in zip(plot_df["is_poscon"], plot_df["fdr_significant"])]
     y_pos = np.arange(len(plot_df))
     ax.barh(y_pos, plot_df["mAP_vs_negcon"], color=colors, alpha=0.8)
     ax.set_yticks(y_pos)
-    ax.set_yticklabels(plot_df["treatment"], fontsize=9)
+    ax.set_yticklabels(plot_df["condition"], fontsize=9)
     ax.set_xlabel("Phenotypic-activity mAP vs negative control")
     ax.set_title("Phenotypic activity: treatment vs control\n(green=poscon, blue=FDR sig, orange=not sig)")
     ax.axvline(x=0.5, color="gray", linestyle="--", alpha=0.5)
@@ -1477,7 +1631,7 @@ def plot_treatment_vs_control(tvc_result: dict, output_path: str | None = None):
         ax.text(val + 0.01, i, f"{val:.3f}", va="center", fontsize=8)
 
     ax = axes[1]
-    non_negcon = results[~results["is_negcon"]]
+    non_negcon = results
     scatter_colors = ["#75A025" if p else "#0279EE" for p in non_negcon["is_poscon"]]
     ax.scatter(non_negcon["cohens_d"], non_negcon["mAP_vs_negcon"], c=scatter_colors, s=100, alpha=0.7, edgecolors="black", linewidth=0.5)
     for _i, (_, row) in enumerate(non_negcon.iterrows()):
@@ -1486,7 +1640,7 @@ def plot_treatment_vs_control(tvc_result: dict, output_path: str | None = None):
         # every label at a fixed (5, 5) point offset makes them overlap.
         _y_offset = 6 if _i % 2 == 0 else -12
         ax.annotate(
-            str(row["treatment"]), (row["cohens_d"], row["mAP_vs_negcon"]),
+            str(row["condition"]), (row["cohens_d"], row["mAP_vs_negcon"]),
             fontsize=7, alpha=0.8, xytext=(5, _y_offset), textcoords="offset points",
         )
     ax.set_xlabel("Cohen's d (RMS) — effect magnitude")
@@ -1495,9 +1649,8 @@ def plot_treatment_vs_control(tvc_result: dict, output_path: str | None = None):
 
     # Quadrant guide: Cohen's d (magnitude) x mAP (detectability) answer
     # different questions -- see classify_effect_detectability's docstring.
-    # Thresholds match ones already used elsewhere in this pipeline (mAP=0.5
-    # is SC-22's poscon-separation threshold; d=0.5 is the fingerprint
-    # "altered feature" threshold used in NB04/NB05), not new arbitrary cutoffs.
+    # Descriptive cut-offs only; d=0.5 is the fingerprint "altered feature"
+    # threshold used in NB04/NB05.
     _d_threshold, _map_threshold = 0.5, 0.5
     ax.axvline(x=_d_threshold, color="gray", linestyle="--", alpha=0.5, linewidth=1)
     ax.axhline(y=_map_threshold, color="gray", linestyle="--", alpha=0.5, linewidth=1)
@@ -1519,16 +1672,14 @@ def plot_treatment_vs_control(tvc_result: dict, output_path: str | None = None):
 
     ax = axes[2]
     plot_df2 = results.sort_values("normalized_mAP", ascending=True)
-    norm_colors = ["#FF9400" if abs(n) < 0.05 else "#0279EE" for n in plot_df2["normalized_mAP"]]
+    norm_colors = ["#0279EE" if s else "#FF9400" for s in plot_df2["fdr_significant"]]
     y_pos2 = np.arange(len(plot_df2))
     ax.barh(y_pos2, plot_df2["normalized_mAP"], color=norm_colors, alpha=0.8)
     ax.set_yticks(y_pos2)
-    ax.set_yticklabels(plot_df2["treatment"], fontsize=9)
+    ax.set_yticklabels(plot_df2["condition"], fontsize=9)
     ax.set_xlabel("Normalized phenotypic-activity mAP")
-    ax.set_title("Phenotypic activity / detectability\n(orange = no detectable phenotype)")
+    ax.set_title("Normalized activity (0 = random)\n(orange = not active, q >= 0.05)")
     ax.axvline(x=0, color="black", linewidth=0.5)
-    ax.axvline(x=0.05, color="red", linestyle="--", alpha=0.3)
-    ax.axvline(x=-0.05, color="red", linestyle="--", alpha=0.3)
 
     plt.tight_layout()
     if output_path:
@@ -1769,9 +1920,7 @@ def generate_go_nogo_dashboard(
         decision = "NO-GO"
         rationale = f"Critical checks failed: {critical[~critical['pass']]['check_id'].tolist()}"
 
-    tvc_res = tvc_result["results"]
-    non_neg = ~tvc_res["is_negcon"]
-    sig = tvc_res["fdr_significant"] & non_neg
+    tvc_res = tvc_result["results"]  # one row per condition, controls excluded
     poscon = tvc_res["is_poscon"]
     cross_pr = batch_result.get("cross_plate_pr_value", np.nan) if "cross_plate_pr_value" in batch_result else np.nan
 
@@ -1779,9 +1928,9 @@ def generate_go_nogo_dashboard(
         "n_plates": len(qc_flags), "n_treatments": int(qc_result["pr_results"]["treatment"].nunique()),
         "mean_pr_fraction": float(qc_flags["pr_fraction"].mean()),
         "cross_plate_pr": float(cross_pr) if not np.isnan(cross_pr) else "N/A",
-        "mean_treatment_map": float(tvc_res.loc[non_neg, "mAP_vs_negcon"].mean()),
-        "n_fdr_significant": int(sig.sum()),
-        "poscon_map": float(tvc_res.loc[poscon, "mAP_vs_negcon"].iloc[0]) if poscon.any() else "N/A",
+        "mean_treatment_map": float(tvc_res["mAP_vs_negcon"].mean()),
+        "n_fdr_significant": int(tvc_res["fdr_significant"].sum()),
+        "poscon_map": float(tvc_res.loc[poscon, "mAP_vs_negcon"].max()) if poscon.any() else "N/A",
         "decision": decision, "rationale": rationale,
     }
 
