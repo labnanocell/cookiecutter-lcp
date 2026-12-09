@@ -1,11 +1,14 @@
 [workspace]
 name = "{{ cookiecutter.repo_name }}"
 version = "0.1.0"
+requires-pixi = ">=0.85"
 description = "Reproducible environment for HCI/HCA profile analysis"
 channels = ["conda-forge", "bioconda"]
 platforms = ["win-64", "osx-arm64", "osx-64", "linux-64"]
 
 [dependencies]
+# botocore (via cytotable) requires python-dateutil<3; conda-forge now ships 4.x.
+python-dateutil = ">=2.8,<3"
 python = ">=3.11,<3.13"  
 jupyterlab = ">=4.0"
 ipykernel = ">=6.0"

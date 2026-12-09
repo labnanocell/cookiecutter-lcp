@@ -124,32 +124,67 @@ References: [CellProfiler](https://github.com/CellProfiler/CellProfiler) and
 
 ### Harmony on Windows
 
-`harmonypy` 2.x does not provide a Windows wheel, so `pixi install` must build
-it from source. In Visual Studio Installer, install **Desktop development with
-C++**, including the **ClangCL** toolset, then run from Command Prompt:
+Check your version with `pixi --version`. Use Pixi **0.85 or later**.
+To update an older version, run `pixi self-update`.
+
+On Windows, installation builds `harmonypy` 2.x from source. In Visual Studio
+Installer, install **Desktop development with C++** and select both components:
+
+- **C++ Clang Compiler for Windows**
+- **MSBuild support for LLVM (clang-cl) toolset**
+
+From the project root, run in Command Prompt:
 
 ```bat
 scripts\install_windows.bat
 ```
 
-The installer automatically detects Visual Studio/Build Tools 2022 or 2026,
-selects the corresponding CMake generator and
-`CMAKE_GENERATOR_TOOLSET=ClangCL`, installs the environment, and verifies the
-`harmonypy` and `inmoose` imports. Because `pixi run` may also synchronize and
-rebuild packages, use the wrapper matching your terminal for later commands:
+The installer detects Visual Studio/Build Tools 2022 or 2026 and prints
+`Using Visual Studio … with ClangCL`. With the project's lockfile, the final
+two lines should be `harmonypy 2.1.0` and `inmoose imported`.
+
+> **For everyday commands in Command Prompt, use `scripts\pixi_windows.bat` in place of `pixi`.**
+> In Git Bash, use `bash scripts/pixi_windows.sh`.
+> Even `pixi run` can synchronize the environment and rebuild Harmony.
 
 ```bash
 # Git Bash
-bash scripts/pixi_windows.sh run marimo edit workspace/analysis/$EXP/analysis/01_samples_retrieval.py
+bash scripts/pixi_windows.sh run marimo edit workspace/analysis/$EXP/analysis/00_convert_to_parquet.py
 ```
 
 ```bat
 rem Command Prompt
-scripts\pixi_windows.bat run marimo edit workspace\analysis\%EXP%\analysis\01_samples_retrieval.py
+scripts\pixi_windows.bat run marimo edit workspace\analysis\%EXP%\analysis\00_convert_to_parquet.py
 ```
 
-The wrappers only supply Harmony's build configuration and forward every other
-argument to Pixi; they do not activate or reuse Conda environments.
+#### Common issues
+
+| Error | Fix |
+| --- | --- |
+| `failed to fetch conda-pypi mapping` | Check your network connection and try again. Keep `conda-pypi-map` enabled. |
+| `botocore` and `python-dateutil` conflict | If your Pixi version is older than 0.85, run `pixi self-update`. |
+| `ClangCL is not installed` | Install both Clang components listed above. |
+| `installation is incomplete` or `could not find any instance of Visual Studio` | In Visual Studio Installer, choose **Continue** or **More → Repair**. |
+| `Does not match the generator used previously` | Delete the old `C:\tmp\harmonypy-build` directory and run the installer again. |
+| `download failed!` when fetching Armadillo | Retry the download. If the network blocks SourceForge, follow the steps below. |
+
+With `armadillo-14.2.2.tar.xz` available locally, extract it to `C:\deps`
+and run the installer from the same Command Prompt:
+
+```bat
+mkdir C:\deps
+tar -xf armadillo-14.2.2.tar.xz -C C:\deps
+set "CMAKE_ARGS=-DFETCHCONTENT_SOURCE_DIR_ARMADILLO=C:/deps/armadillo-14.2.2"
+scripts\install_windows.bat
+```
+
+### Updating an older project
+
+1. Create a new project with `pixi exec cruft create https://github.com/labnanocell/cookiecutter-lcp`.
+2. Under `workspace/`, copy each experiment's folders to the same paths in the new project: `metadata/{EXP}/`, `backend/{EXP}/`, `images/{EXP}/`, `pipelines/{EXP}/`, `analysis/{EXP}/`, `profiles/{EXP}/`, and `models/{EXP}/`. Keep the originals during migration.
+3. Use the new project's `hca_pipeline/`, `templates/` directories, `scripts/`, and `pixi.*` files.
+4. For experiments still awaiting analysis, use the new notebooks from `workspace/analysis/templates/` in the experiment's analysis folder and start with NB00 (`00_convert_to_parquet.py`).
+5. Delete the old project only after checking the copied files and results in the new project.
 
 ### Usage
 
